@@ -1,0 +1,821 @@
+import { readZip, writeZip, type ZipEntries } from './zip';
+import { parseScene, flattenLayers, type MediaDecl, type Scene } from './amxml';
+import { Renderer, mediaFilename, type MediaResource } from './render';
+import { CkRenderer } from './ckrender';
+import { initCanvasKit, prefetchSceneFonts, registerImportedFont } from './ck';
+import { prefetchSceneEffects, prefetchEffectImages, sceneUnsupportedEffects } from './effectdefs';
+import { parseModelFile, type ModelMesh, type OpenEntry } from './models';
+import { initEasing } from './easing';
+import { AudioEngine } from './audio';
+
+interface MediaEntry {
+  uri: string;
+  filename: string;
+  decl?: MediaDecl;
+  kind: 'image' | 'video' | 'audio' | 'unknown';
+  entryName?: string;
+  originalRes: MediaResource;
+  res: MediaResource;
+  originalBytes?: Uint8Array;
+  originalUrl?: string;
+  replaced: boolean;
+  replacedBytes?: Uint8Array;
+  replacedName?: string;
+  replacedType?: string;
+  thumb?: string;
+  layerCount: number;
+}
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const canvas = $<HTMLCanvasElement>('canvas');
+const canvasBox = $('canvasBox');
+const stageView = $('stageView');
+const emptyState = $('emptyState');
+const transport = $('transport');
+const timeRange = $<HTMLInputElement>('timeRange');
+const timeLabel = $('timeLabel');
+const playBtn = $('playBtn');
+const loopBtn = $('loopBtn');
+const mediaList = $('mediaList');
+const mediaCount = $('mediaCount');
+const mediaHint = $('mediaHint');
+const sceneInfo = $('sceneInfo');
+const exportBtn = $<HTMLButtonElement>('exportBtn');
+const overlay = $('overlay');
+const overlayText = $('overlayText');
+const overlaySub = $('overlaySub');
+const toastEl = $('toast');
+const linkInput = $<HTMLInputElement>('linkInput');
+
+interface State {
+  scene: Scene | null;
+  entries: ZipEntries | null;
+  xmlName: string;
+  media: Map<string, MediaEntry>;
+  list: MediaEntry[];
+  renderer: { resize(w: number, h: number, dpr?: number): void; draw(t: number, playing: boolean): void; dispose?(): void } | null;
+  rendererKind: 'Skia/WASM' | 'Canvas 2D';
+  time: number;
+  playing: boolean;
+  loop: boolean;
+  raf: number;
+  lastTs: number;
+  objectUrls: string[];
+  audio: AudioEngine | null;
+}
+
+const state: State = {
+  scene: null, entries: null, xmlName: 'project.xml', media: new Map(), list: [],
+  renderer: null, rendererKind: 'Canvas 2D', time: 0, playing: false, loop: true, raf: 0, lastTs: 0, objectUrls: [], audio: null,
+};
+
+let toastTimer = 0;
+function toast(msg: string, isError = false) {
+  toastEl.textContent = msg;
+  toastEl.className = 'toast' + (isError ? ' error' : '');
+  toastEl.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, 4200);
+}
+
+function showOverlay(title: string, sub = '') {
+  overlayText.textContent = title;
+  overlaySub.textContent = sub;
+  overlay.hidden = false;
+}
+function hideOverlay() { overlay.hidden = true; }
+
+function cleanUpMedia() {
+  state.audio?.dispose();
+  state.audio = null;
+  for (const m of state.list) {
+    if (m.originalUrl) URL.revokeObjectURL(m.originalUrl);
+  }
+  for (const m of state.media.values()) {
+    if (m.res.kind === 'video' && m.res.video) { m.res.video.pause(); m.res.video.removeAttribute('src'); m.res.video.load(); }
+  }
+  for (const u of state.objectUrls) URL.revokeObjectURL(u);
+  state.objectUrls = [];
+}
+
+function guessType(name: string): string {
+  const ext = name.toLowerCase().split('.').pop() ?? '';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'svg') return 'image/svg+xml';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'mp4' || ext === 'm4v') return 'video/mp4';
+  if (ext === 'webm') return 'video/webm';
+  if (ext === 'mp3') return 'audio/mpeg';
+  if (ext === 'm4a') return 'audio/mp4';
+  if (ext === 'wav') return 'audio/wav';
+  return 'application/octet-stream';
+}
+
+function kindOf(uri: string, decl: MediaDecl | undefined, hint?: string): MediaResource['kind'] {
+  const t = (decl?.type || guessType(decl?.filename || uri)).toLowerCase();
+  if (t.startsWith('image/')) return 'image';
+  if (t.startsWith('video/')) return 'video';
+  if (t.startsWith('audio/')) return 'audio';
+  if (hint === 'image') return 'image';
+  if (hint === 'video') return 'video';
+  const ext = (decl?.filename || uri).toLowerCase().split('.').pop() ?? '';
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'].includes(ext)) return 'image';
+  if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) return 'video';
+  if (['mp3', 'm4a', 'wav', 'ogg', 'aac'].includes(ext)) return 'audio';
+  return 'unknown';
+}
+
+function baseName(path: string): string {
+  const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return cut >= 0 ? path.slice(cut + 1) : path;
+}
+
+function findEntry(entries: ZipEntries, uri: string, decl?: MediaDecl): string | undefined {
+  const stripped = uri.replace(/^amproj:/, '');
+  const candidates = [stripped, decl?.filename, mediaFilename(uri), baseName(stripped)].filter(Boolean) as string[];
+  for (const c of candidates) if (entries.has(c)) return c;
+  const wanted = new Set(candidates.map(baseName));
+  for (const key of entries.keys()) {
+    if (wanted.has(baseName(key))) return key;
+  }
+  return undefined;
+}
+
+async function decodeImage(bytes: Uint8Array, type: string): Promise<{ image: ImageBitmap | HTMLImageElement; width: number; height: number; url: string }> {
+  const blob = new Blob([bytes as BlobPart], { type });
+  const url = URL.createObjectURL(blob);
+  try {
+    const bmp = await createImageBitmap(blob);
+    if (bmp.width > 0 && bmp.height > 0) return { image: bmp, width: bmp.width, height: bmp.height, url };
+    bmp.close();
+  } catch { }
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = url;
+  try {
+    await img.decode();
+  } catch {
+    URL.revokeObjectURL(url);
+    throw new Error('Could not decode image');
+  }
+  return { image: img, width: img.naturalWidth || 300, height: img.naturalHeight || 300, url };
+}
+
+function makeThumb(image: ImageBitmap | HTMLImageElement, w: number, h: number): string {
+  const size = 104;
+  const c = document.createElement('canvas');
+  c.width = size; c.height = size;
+  const ctx = c.getContext('2d');
+  if (!ctx) return '';
+  const scale = Math.max(size / w, size / h);
+  const dw = w * scale, dh = h * scale;
+  ctx.drawImage(image, (size - dw) / 2, (size - dh) / 2, dw, dh);
+  try { return c.toDataURL('image/jpeg', 0.72); } catch { return ''; }
+}
+
+function makeVideoResource(uri: string, filename: string, url: string): MediaResource {
+  const v = document.createElement('video');
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = 'auto';
+  v.src = url;
+  v.addEventListener('seeked', () => requestRender());
+  v.addEventListener('loadeddata', () => requestRender());
+  const res: MediaResource = { uri, kind: 'video', filename, video: v, width: 1280, height: 720, missing: false };
+  v.addEventListener('loadedmetadata', () => {
+    res.width = v.videoWidth || res.width;
+    res.height = v.videoHeight || res.height;
+  });
+  return res;
+}
+
+let loadVersion = 0;
+async function initProject(xmlText: string, entries: ZipEntries, xmlName: string, sourceLabel = '', expectedVersion?: number): Promise<boolean> {
+  const myVersion = expectedVersion ?? ++loadVersion;
+  const stale = () => myVersion !== loadVersion;
+  showOverlay('Parsing project…');
+  cleanUpMedia();
+  pause();
+  const scene = parseScene(xmlText);
+  const effectsReady = prefetchSceneEffects(scene);
+  const uris = new Map<string, { decl?: MediaDecl; hint?: string; layerCount: number }>();
+  for (const d of scene.media) uris.set(d.uri, { decl: d, layerCount: 0 });
+  const allLayers = flattenLayers(scene);
+  for (const l of allLayers) {
+    if (l.fillImage) {
+      const e = uris.get(l.fillImage) ?? { hint: 'image', layerCount: 0 };
+      e.hint = 'image'; e.layerCount++; uris.set(l.fillImage, e);
+    }
+    if (l.fillVideo) {
+      const e = uris.get(l.fillVideo) ?? { hint: 'video', layerCount: 0 };
+      e.hint = 'video'; e.layerCount++; uris.set(l.fillVideo, e);
+    }
+  }
+
+  const media = new Map<string, MediaEntry>();
+  const tasks: Promise<void>[] = [];
+  let done = 0;
+  const total = uris.size;
+  for (const [uri, info] of uris) {
+    const decl = info.decl;
+    const filename = decl?.filename || mediaFilename(uri);
+    const kind = kindOf(uri, decl, info.hint);
+    const entryName = findEntry(entries, uri, decl);
+    const bytes = entryName ? entries.get(entryName) : undefined;
+    const fallbackRes: MediaResource = { uri, kind, filename, width: decl?.width || 0, height: decl?.height || 0, missing: true };
+    const me: MediaEntry = {
+      uri, filename, decl, kind, entryName,
+      originalRes: fallbackRes, res: fallbackRes,
+      originalBytes: bytes ? bytes.slice() : undefined,
+      replaced: false, layerCount: info.layerCount,
+    };
+    media.set(uri, me);
+    if (!bytes || kind === 'audio' || kind === 'unknown') continue;
+    tasks.push((async () => {
+      try {
+        if (kind === 'image') {
+          const type = decl?.type || guessType(filename);
+          const img = await decodeImage(bytes, type);
+          me.originalUrl = img.url;
+          state.objectUrls.push(img.url);
+          const res: MediaResource = { uri, kind: 'image', filename, image: img.image, width: img.width, height: img.height, missing: false };
+          me.originalRes = res; me.res = res;
+          me.thumb = makeThumb(img.image, img.width, img.height);
+        } else if (kind === 'video') {
+          const type = decl?.type || guessType(filename);
+          const blob = new Blob([bytes as BlobPart], { type });
+          const url = URL.createObjectURL(blob);
+          state.objectUrls.push(url);
+          const res = makeVideoResource(uri, filename, url);
+          me.originalRes = res; me.res = res;
+        }
+      } catch (err) {
+        console.warn('media decode failed', uri, err);
+      } finally {
+        done++;
+        if (!stale()) showOverlay('Decoding media…', `${done} / ${total}`);
+      }
+    })());
+  }
+  await Promise.all(tasks);
+  if (stale()) return false;
+  state.scene = scene;
+  state.entries = entries;
+  state.xmlName = xmlName;
+  state.media = media;
+  state.list = [...media.values()].filter((m) => m.kind === 'image' || m.kind === 'video');
+  state.time = 0;
+  await effectsReady;
+  if (stale()) return false;
+  const modelMap = new Map<string, ModelMesh>();
+  const modelLayers = allLayers.filter((l) => l.tag === 'model' && l.modelSrc);
+  if (modelLayers.length) {
+    if (!stale()) showOverlay('Loading 3D models…');
+    const normPath = (s: string) => s.replace(/\\/g, '/').replace(/\/+/g, '/');
+    const openFor = (modelEntry: string): OpenEntry => {
+      const slash = modelEntry.lastIndexOf('/');
+      const dir = slash >= 0 ? modelEntry.slice(0, slash + 1) : '';
+      return (rel: string) => {
+        const clean = normPath(decodeURIComponent(rel)).replace(/^\//, '');
+        if (entries.has(rel)) return entries.get(rel);
+        if (entries.has(clean)) return entries.get(clean);
+        if (entries.has(dir + clean)) return entries.get(dir + clean);
+        const base = clean.split('/').pop()?.toLowerCase() || '';
+        for (const [k, v] of entries) if (k.toLowerCase().endsWith('/' + base) || k.toLowerCase() === base) return v;
+        return undefined;
+      };
+    };
+    await Promise.all(modelLayers.map(async (l) => {
+      const src = l.modelSrc;
+      if (modelMap.has(src)) return;
+      const decl = scene.media.find((m) => m.uri === src);
+      let entry: string | undefined;
+      if (entries.has(src)) entry = src;
+      else if (decl) entry = findEntry(entries, src, decl);
+      if (!entry) {
+        const base = src.split(/[\\/]/).pop()?.toLowerCase() || '';
+        entry = [...entries.keys()].find((k) => /\.(obj|gltf|glb)$/i.test(k) && (k.toLowerCase().endsWith('/' + base) || k.toLowerCase() === base));
+      }
+      if (!entry) return;
+      const bytes = entries.get(entry);
+      if (!bytes) return;
+      try {
+        const mesh = await parseModelFile(entry, bytes, openFor(entry));
+        if (mesh.triangles.length) modelMap.set(src, mesh);
+      } catch (err) {
+        console.warn('model load failed', src, err);
+      }
+    }));
+  }
+  const lookup = { get: (uri: string) => media.get(uri)?.res, getModel: (uri: string) => modelMap.get(uri) };
+  if (stale()) return false;
+  const ckEnv = await initCanvasKit();
+  if (stale()) return false;
+  const oldRenderer = state.renderer;
+  let nextRenderer: CkRenderer | Renderer;
+  let nextKind = 'Skia/WASM';
+  if (ckEnv) {
+    try {
+      for (const [name, data] of entries) {
+        if (/\.(ttf|otf)$/i.test(name)) {
+          const copy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+          registerImportedFont(name, copy);
+        }
+      }
+      await Promise.all([prefetchSceneFonts(scene), prefetchEffectImages(ckEnv.ck)]);
+      if (stale()) return false;
+      nextRenderer = new CkRenderer(canvas, scene, lookup, ckEnv);
+      nextKind = 'Skia/WASM';
+    } catch (err) {
+      console.warn('CanvasKit renderer failed, using Canvas 2D', err);
+      nextRenderer = new Renderer(canvas, scene, lookup);
+      nextKind = 'Canvas 2D';
+    }
+  } else {
+    nextRenderer = new Renderer(canvas, scene, lookup);
+    nextKind = 'Canvas 2D';
+  }
+  if (stale()) { try { nextRenderer.dispose?.(); } catch { } return false; }
+  const nextAudio = new AudioEngine(scene.layers, (src) => {
+    const decl = scene.media.find((d) => d.uri === src);
+    const entry = findEntry(entries, src, decl);
+    const bytes = entry ? entries.get(entry) : undefined;
+    if (bytes?.length) return { bytes, type: decl?.type || guessType(decl?.filename || src) };
+    if (/^https?:\/\//i.test(src)) return { externalUrl: src };
+    return undefined;
+  });
+  if (stale()) { try { nextRenderer.dispose?.(); } catch { } nextAudio.dispose(); return false; }
+  const oldAudio = state.audio;
+  state.renderer = nextRenderer;
+  state.rendererKind = nextKind;
+  state.audio = nextAudio;
+  oldRenderer?.dispose?.();
+  oldAudio?.dispose();
+  nextAudio.sync(state.time, false, true);
+  emptyState.classList.add('hidden');
+  transport.hidden = false;
+  exportBtn.disabled = false;
+  timeRange.max = String(Math.max(1, scene.totalTime));
+  timeRange.value = '0';
+  if (sourceLabel) linkInput.value = sourceLabel;
+
+  renderMediaList();
+  renderInfo();
+  resizeCanvas();
+  hideOverlay();
+  return true;
+}
+
+function renderMediaList() {
+  const images = state.list.filter((m) => m.kind === 'image');
+  const videos = state.list.filter((m) => m.kind === 'video');
+  mediaCount.textContent = String(images.length + videos.length);
+  if (!state.scene) return;
+  if (!state.list.length) {
+    mediaHint.textContent = 'This project has no image or video layers.';
+    mediaList.innerHTML = '';
+    return;
+  }
+  mediaHint.textContent = images.length
+    ? 'Tap Replace on a picture to swap it into the template. Changes appear live in the preview and are embedded when you export.'
+    : 'This project only has video/other media. Image replacement is available on image layers.';
+
+  const card = (m: MediaEntry, idx: number) => {
+    const isImage = m.kind === 'image';
+    const missing = !m.res.image && !m.res.video;
+    const badge = m.replaced ? '<span class="badge ok">replaced</span>' : missing ? '<span class="badge miss">missing</span>' : '';
+    const kindBadge = isImage ? '' : '<span class="badge vid">video</span>';
+    const thumb = m.thumb ? `<img src="${m.thumb}" alt="" />` : `<span class="noimg">${isImage ? 'IMG' : 'VID'}</span>`;
+    const layers = m.layerCount > 0 ? `${m.layerCount} layer${m.layerCount === 1 ? '' : 's'}` : (isImage ? 'asset' : '');
+    const replaceBtn = isImage
+      ? `<label class="btn small">Replace<input type="file" accept="image/*" data-replace="${idx}" hidden /></label><button class="btn small reset" data-reset="${idx}" type="button">Reset</button>`
+      : '';
+    return `<div class="media-card${m.replaced ? ' replaced' : ''}">
+      <div class="thumb">${thumb}</div>
+      <div class="meta">
+        <div class="mname" title="${escapeAttr(m.res.filename || m.filename)}">${escapeHtml(m.replaced && m.replacedName ? m.replacedName : (m.res.filename || m.filename))}</div>
+        <div class="msub">${layers ? `<span>${layers}</span>` : ''}${badge}${kindBadge}</div>
+      </div>
+      <div class="actions">${replaceBtn}</div>
+    </div>`;
+  };
+  mediaList.innerHTML = images.map((m) => card(m, state.list.indexOf(m))).join('') + videos.map((m) => card(m, state.list.indexOf(m))).join('');
+}
+
+function renderInfo() {
+  const s = state.scene;
+  if (!s) return;
+  const unsupported = sceneUnsupportedEffects(s);
+  const dur = (s.totalTime / 1000).toFixed(2);
+  const replaced = state.list.filter((m) => m.replaced).length;
+  const rows: [string, string][] = [
+    ['Resolution', `${s.width} × ${s.height}`],
+    ['Duration', `${dur}s @ ${s.fps} fps`],
+    ['Layers', String(flattenLayers(s).filter((l) => !['audio', 'nullobj', 'camera', 'light'].includes(l.tag)).length)],
+    ['Media', `${state.list.filter((m) => m.kind === 'image').length} images · ${state.list.filter((m) => m.kind === 'video').length} videos`],
+    ['Source', s.am.startsWith('com.alightcreative') ? 'Alight Motion' : (s.am || 'Unknown')],
+    ['Renderer', state.rendererKind],
+  ];
+  if (replaced) rows.push(['Edited', `${replaced} image${replaced === 1 ? '' : 's'} replaced`]);
+  const unsupportedHtml = unsupported.length
+    ? `<div class="chips">${unsupported.map((u) => `<span class="chip warn" title="Not rendered in the web preview">${escapeHtml(u.name)} ×${u.count}</span>`).join('')}</div>
+       <p class="hint">Effects above are kept in the XML and export unchanged; the web preview skips them.</p>`
+    : `<div class="chips"><span class="chip ok">All effects previewed</span></div>`;
+  sceneInfo.innerHTML = `
+    <div class="title">${escapeHtml(s.title)}</div>
+    ${rows.map(([k, v]) => `<div class="row"><span class="k">${k}</span><span class="v">${escapeHtml(v)}</span></div>`).join('')}
+    <h3>Effects</h3>
+    ${unsupportedHtml}
+    <div class="export-row">
+      <button class="btn accent" id="exportBtn2" type="button" ${state.list.some((m) => m.replaced) ? '' : 'disabled'}>Download edited .zip</button>
+      <span class="hint" style="margin:0">${state.list.some((m) => m.replaced) ? 'Your replaced pictures are embedded; the XML is untouched.' : 'Replace at least one picture to enable export.'}</span>
+    </div>`;
+  const b = document.getElementById('exportBtn2');
+  if (b) b.addEventListener('click', exportProject);
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
+}
+function escapeAttr(s: string): string { return escapeHtml(s); }
+
+function resizeCanvas() {
+  const s = state.scene;
+  if (!s || !state.renderer) return;
+  const availW = Math.max(120, stageView.clientWidth - 24);
+  const availH = Math.max(120, stageView.clientHeight - 24);
+  const ratio = s.width / s.height;
+  let w = availW, h = w / ratio;
+  if (h > availH) { h = availH; w = h * ratio; }
+  const cssW = `${Math.round(w)}px`, cssH = `${Math.round(h)}px`;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const targetCW = Math.max(1, Math.round(w * dpr)), targetCH = Math.max(1, Math.round(h * dpr));
+  if (canvasBox.style.width === cssW && canvasBox.style.height === cssH && canvas.width === targetCW && canvas.height === targetCH && ((state.renderer as any).readyForDraw?.() ?? true)) { render(); return; }
+  canvasBox.style.width = cssW;
+  canvasBox.style.height = cssH;
+  state.renderer.resize(w, h);
+  render();
+}
+
+function formatTime(ms: number): string {
+  const t = Math.max(0, ms) / 1000;
+  const m = Math.floor(t / 60);
+  const s = t - m * 60;
+  return `${m}:${s.toFixed(2).padStart(5, '0')}`;
+}
+
+function requestRender() {
+  if (!state.renderer || !state.scene) return;
+  state.renderer.draw(state.time, state.playing);
+}
+
+function render() {
+  if (!state.renderer || !state.scene) return;
+  state.renderer.draw(state.time, state.playing);
+  timeRange.value = String(Math.round(state.time));
+  timeLabel.textContent = `${formatTime(state.time)} / ${formatTime(state.scene.totalTime)}`;
+}
+
+function tick(ts: number) {
+  if (!state.playing || !state.scene) return;
+  const dt = Math.min(100, ts - state.lastTs);
+  state.lastTs = ts;
+  state.time += dt;
+  if (state.time >= state.scene.totalTime) {
+    if (state.loop) state.time = state.time % Math.max(1, state.scene.totalTime);
+    else { state.time = state.scene.totalTime; pause(); render(); return; }
+  }
+  state.audio?.sync(state.time, true);
+  render();
+  state.raf = requestAnimationFrame(tick);
+}
+
+function play() {
+  if (!state.scene) return;
+  if (state.time >= state.scene.totalTime) state.time = 0;
+  state.playing = true;
+  playBtn.textContent = '❚❚';
+  state.audio?.sync(state.time, true, true);
+  state.lastTs = performance.now();
+  state.raf = requestAnimationFrame(tick);
+}
+function pause() {
+  state.playing = false;
+  playBtn.textContent = '▶';
+  cancelAnimationFrame(state.raf);
+  state.audio?.sync(state.time, false);
+}
+function togglePlay() { if (state.playing) { pause(); render(); } else play(); }
+
+async function replaceMedia(idx: number, file: File) {
+  const me = state.list[idx];
+  if (!me || me.kind !== 'image') return;
+  try {
+    showOverlay('Processing image…', file.name);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const type = file.type || guessType(file.name);
+    const img = await decodeImage(bytes, type);
+    state.objectUrls.push(img.url);
+    me.res = { uri: me.uri, kind: 'image', filename: file.name, image: img.image, width: img.width, height: img.height, missing: false };
+    me.replaced = true;
+    me.replacedBytes = bytes;
+    me.replacedName = file.name;
+    me.replacedType = type;
+    me.thumb = makeThumb(img.image, img.width, img.height);
+    renderMediaList();
+    renderInfo();
+    render();
+    hideOverlay();
+    toast(`Replaced with ${file.name}`);
+  } catch (err) {
+    hideOverlay();
+    toast(`Could not use that image: ${(err as Error).message}`, true);
+  }
+}
+
+function resetMedia(idx: number) {
+  const me = state.list[idx];
+  if (!me || !me.replaced) return;
+  me.res = me.originalRes;
+  me.replaced = false;
+  me.replacedBytes = undefined;
+  me.replacedName = undefined;
+  me.replacedType = undefined;
+  renderMediaList();
+  renderInfo();
+  render();
+  toast('Restored original image');
+}
+
+function sanitizeName(name: string): string {
+  return name.replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '') || 'project';
+}
+
+async function sha1Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-1', bytes as unknown as BufferSource);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+
+async function exportProject() {
+  if (!state.scene || !state.entries) return;
+  try {
+    showOverlay('Building edited package…');
+    const entries: ZipEntries = new Map();
+    for (const [k, v] of state.entries) entries.set(k, v);
+    const replacedNames: { oldName: string; newName: string; bytes: Uint8Array }[] = [];
+    for (const m of state.list) {
+      if (!m.replaced || !m.replacedBytes) continue;
+      const target = m.entryName || m.decl?.filename || mediaFilename(m.uri);
+      entries.set(target, m.replacedBytes);
+      replacedNames.push({ oldName: target, newName: target, bytes: m.replacedBytes });
+    }
+    if (!entries.has(state.xmlName)) {
+    }
+    // Refresh SHA-1 hashes in manifest.txt when present so Alight Motion accepts the package.
+    if (entries.has('manifest.txt') && replacedNames.length) {
+      const text = new TextDecoder().decode(entries.get('manifest.txt'));
+      const lines = text.split(/\r?\n/);
+      const hashBy = new Map<string, string>();
+      for (const r of replacedNames) hashBy.set(baseName(r.newName), await sha1Hex(r.bytes));
+      const updated = lines.map((line) => {
+        const i = line.indexOf(':');
+        if (i < 0) return line;
+        const name = line.slice(i + 1);
+        const h = hashBy.get(name) ?? hashBy.get(baseName(name));
+        return h ? `${h}:${name}` : line;
+      }).join('\n');
+      entries.set('manifest.txt', new TextEncoder().encode(updated));
+    }
+    const zip = writeZip(entries);
+    const blob = new Blob([zip as BlobPart], { type: 'application/zip' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${sanitizeName(state.scene.title)}-edited.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    hideOverlay();
+    toast('Exported edited project package');
+  } catch (err) {
+    hideOverlay();
+    toast(`Export failed: ${(err as Error).message}`, true);
+  }
+}
+
+async function loadZipBuffer(buf: ArrayBuffer, label = '', expectedVersion?: number): Promise<boolean> {
+  const myVersion = expectedVersion ?? ++loadVersion;
+  try {
+    showOverlay('Unpacking project…');
+    const entries = await readZip(buf);
+    if (myVersion !== loadVersion) return false;
+    let xmlName: string | undefined;
+    const td = new TextDecoder();
+    for (const [name, data] of entries) {
+      if (!/\.xml$/i.test(name) || data.length > 8 * 1024 * 1024) continue;
+      const head = td.decode(data.subarray(0, Math.min(data.length, 600)));
+      if (head.includes('<scene')) { xmlName = name; break; }
+    }
+    if (!xmlName) throw new Error('No project XML with a <scene> element found in the archive');
+    const xmlText = td.decode(entries.get(xmlName)!);
+    return await initProject(xmlText, entries, xmlName, label, myVersion);
+  } catch (err) {
+    if (myVersion === loadVersion) { console.error('Load failed', err); hideOverlay(); toast((err as Error).message, true); }
+    return false;
+  }
+}
+
+async function loadXmlText(text: string, name = 'project.xml', label = '') {
+  const myVersion = ++loadVersion;
+  try {
+    showOverlay('Parsing XML…');
+    const entries: ZipEntries = new Map();
+    entries.set(name, new TextEncoder().encode(text));
+    await initProject(text, entries, name, label, myVersion);
+  } catch (err) {
+    if (myVersion === loadVersion) { console.error('Load failed', err); hideOverlay(); toast((err as Error).message, true); }
+  }
+}
+
+async function loadFromUrl(raw: string) {
+  const url = raw.trim();
+  if (!url) return;
+  const myVersion = ++loadVersion;
+  try {
+    showOverlay('Fetching project link…', url);
+    const res = await fetch(`/api/resolve?url=${encodeURIComponent(url)}`);
+    if (!res.ok) {
+      const msg = await res.text().catch(() => '');
+      throw new Error(msg || `Request failed (${res.status})`);
+    }
+    const buf = await res.arrayBuffer();
+    if (myVersion !== loadVersion) return;
+    const ok = await loadZipBuffer(buf, url, myVersion);
+    if (!ok || myVersion !== loadVersion) return;
+    const u = new URL(location.href);
+    u.searchParams.set('url', url);
+    history.replaceState(null, '', u.toString());
+  } catch (err) {
+    if (myVersion === loadVersion) { console.error('Load failed', err); hideOverlay(); toast(`Could not load link: ${(err as Error).message}`, true); }
+  }
+}
+
+function svgPlaceholder(label: string, c1: string, c2: string): Uint8Array {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${c1}"/><stop offset="1" stop-color="${c2}"/></linearGradient></defs>
+  <rect width="800" height="1000" fill="url(#g)"/>
+  <circle cx="400" cy="420" r="150" fill="rgba(255,255,255,.22)"/>
+  <path d="M240 640 L360 500 L450 590 L530 520 L620 640 Z" fill="rgba(255,255,255,.35)"/>
+  <text x="400" y="860" text-anchor="middle" font-family="system-ui,sans-serif" font-size="64" font-weight="800" fill="rgba(255,255,255,.9)">${label}</text>
+</svg>`;
+  return new TextEncoder().encode(svg);
+}
+
+async function loadDemo() {
+  const xml = `<?xml version='1.0' encoding='UTF-8' ?>
+<scene title="Demo Template" width="1080" height="1080" exportWidth="1080" exportHeight="1080" bgcolor="#ff0b0d14" totalTime="4000" fps="30" am="com.alightcreative.motion/5.0" amver="1001615">
+  <media uri="amproj:photo-a.svg" filename="photo-a.svg" type="image/svg+xml" />
+  <media uri="amproj:photo-b.svg" filename="photo-b.svg" type="image/svg+xml" />
+  <shape id="1" label="Background" startTime="0" endTime="4000" fillType="color" s=".rect">
+    <transform><location value="540,540,0" /></transform>
+    <fillColor value="#ff10131f" />
+    <property name="size" type="vec2" value="1080,1080" />
+  </shape>
+  <shape id="2" label="Glow" startTime="0" endTime="4000" fillType="color" s=".ellipse">
+    <transform>
+      <location><kf t="0" v="230,260,0" /><kf t="0.5" v="820,340,0" e="cubicBezier 0.42 0.0 0.58 1.0" /><kf t="1" v="260,780,0" e="cubicBezier 0.42 0.0 0.58 1.0" /></location>
+      <scale><kf t="0" v="1,1" /><kf t="0.5" v="1.25,1.25" e="cubicBezier 0.42 0.0 0.58 1.0" /><kf t="1" v="1,1" /></scale>
+    </transform>
+    <fillColor><kf t="0" v="#ff6c5ce7" /><kf t="0.5" v="#ffff5ca8" e="cubicBezier 0.42 0.0 0.58 1.0" /><kf t="1" v="#ff22d3ee" /></fillColor>
+    <property name="size" type="vec2" value="460,460" />
+  </shape>
+  <shape id="3" label="Photo A" startTime="0" endTime="4000" fillType="media" fillImage="amproj:photo-a.svg" mediaFillMode="fill" s=".rect">
+    <transform>
+      <location value="330,560,0" />
+      <rotation value="-7" />
+      <scale><kf t="0" v="0.86,0.86" /><kf t="0.18" v="1,1" e="cubicBezier 0.34 1.56 0.64 1" /></scale>
+    </transform>
+    <property name="size" type="vec2" value="420,520" />
+  </shape>
+  <shape id="4" label="Photo B" startTime="0" endTime="4000" fillType="media" fillImage="amproj:photo-b.svg" mediaFillMode="fill" s=".ellipse">
+    <transform>
+      <location value="780,580,0" />
+      <rotation value="6" />
+      <scale><kf t="0" v="0.86,0.86" /><kf t="0.22" v="1,1" e="cubicBezier 0.34 1.56 0.64 1" /></scale>
+    </transform>
+    <property name="size" type="vec2" value="320,320" />
+  </shape>
+  <text id="5" label="Title" startTime="0" endTime="4000" fillType="color" size="78" font="googlefonts?name=Inter&amp;weight=800" wrapWidth="900" align="center">
+    <transform>
+      <location value="540,930,0" />
+      <scale><kf t="0" v="0.6,0.6" /><kf t="0.25" v="1,1" e="elastic 0.6 0.5 0.5" /></scale>
+    </transform>
+    <fillColor value="#fff6f4ff" />
+    <content>YOUR TITLE HERE</content>
+  </text>
+  <text id="6" label="Subtitle" startTime="0" endTime="4000" fillType="color" size="28" font="googlefonts?name=Inter&amp;weight=500" wrapWidth="900" align="center">
+    <transform><location value="540,1000,0" /></transform>
+    <fillColor value="#ff98a2ba" />
+    <content>Replace a photo from the Media panel</content>
+  </text>
+</scene>`;
+  const entries: ZipEntries = new Map();
+  entries.set('project.xml', new TextEncoder().encode(xml));
+  entries.set('photo-a.svg', svgPlaceholder('PHOTO A', '#6c5ce7', '#3b82f6'));
+  entries.set('photo-b.svg', svgPlaceholder('PHOTO B', '#ff5ca8', '#f97316'));
+  linkInput.value = '';
+  return initProject(xml, entries, 'project.xml');
+}
+
+function wireEvents() {
+  $('linkForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = linkInput.value.trim();
+    if (v) loadFromUrl(v);
+  });
+  $('fileInput').addEventListener('change', async (e) => {
+    const input = e.target as HTMLInputElement;
+    const f = input.files?.[0];
+    if (!f) return;
+    input.value = '';
+    if (/\.xml$/i.test(f.name) || f.type.includes('xml')) await loadXmlText(await f.text(), f.name);
+    else await loadZipBuffer(await f.arrayBuffer(), '');
+  });
+  $('demoBtn').addEventListener('click', () => { history.replaceState(null, '', location.pathname); loadDemo(); });
+  exportBtn.addEventListener('click', exportProject);
+  mediaList.addEventListener('change', (e) => {
+    const t = e.target as HTMLInputElement;
+    if (t.matches('input[data-replace]') && t.files?.[0]) {
+      replaceMedia(Number(t.dataset.replace), t.files[0]);
+    }
+  });
+  mediaList.addEventListener('click', (e) => {
+    const t = (e.target as HTMLElement).closest('[data-reset]') as HTMLElement | null;
+    if (t) resetMedia(Number(t.dataset.reset));
+  });
+  playBtn.addEventListener('click', togglePlay);
+  $('prevFrame').addEventListener('click', () => stepFrame(-1));
+  $('nextFrame').addEventListener('click', () => stepFrame(1));
+  loopBtn.addEventListener('click', () => {
+    state.loop = !state.loop;
+    loopBtn.classList.toggle('active', state.loop);
+  });
+  loopBtn.classList.toggle('active', state.loop);
+  timeRange.addEventListener('input', () => {
+    if (!state.scene) return;
+    state.time = Number(timeRange.value);
+    state.audio?.sync(state.time, state.playing, true);
+    render();
+  });
+  window.addEventListener('keydown', (e) => {
+    const t = e.target as HTMLElement;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    if (!state.scene) return;
+    if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+    else if (e.code === 'ArrowLeft') { e.preventDefault(); stepFrame(-1); }
+    else if (e.code === 'ArrowRight') { e.preventDefault(); stepFrame(1); }
+  });
+  new ResizeObserver(() => resizeCanvas()).observe(stageView);
+  window.addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('dragging'); });
+  window.addEventListener('dragleave', (e) => { if (e.relatedTarget === null) document.body.classList.remove('dragging'); });
+  window.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    document.body.classList.remove('dragging');
+    const f = e.dataTransfer?.files?.[0];
+    if (!f) return;
+    if (/\.xml$/i.test(f.name) || f.type.includes('xml')) await loadXmlText(await f.text(), f.name);
+    else await loadZipBuffer(await f.arrayBuffer(), '');
+  });
+}
+
+function stepFrame(dir: number) {
+  if (!state.scene) return;
+  pause();
+  const frame = 1000 / state.scene.fps;
+  state.time = Math.max(0, Math.min(state.scene.totalTime, state.time + dir * frame));
+  render();
+}
+
+async function boot() {
+  showOverlay('Loading project…');
+  wireEvents();
+  void initCanvasKit();
+  try {
+    await initEasing('/easing.wasm');
+  } catch (err) {
+    console.warn('easing wasm unavailable, using linear easing', err);
+  }
+  const u = new URL(location.href);
+  const linked = u.searchParams.get('url');
+  if (linked) {
+    linkInput.value = linked;
+    loadFromUrl(linked);
+  } else {
+    await loadDemo();
+  }
+}
+
+boot();

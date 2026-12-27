@@ -1,0 +1,19 @@
+{
+  "name": "ciesmotion",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build src/main.ts --outfile public/app.js --target browser --minify",
+    "dev": "bun run build && bun server.ts",
+    "start": "bun server.ts",
+    "test": "bun test",
+    "build:wasm": "bash wasm/build.sh"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
+  },
+  "dependencies": {
+    "canvaskit-wasm": "^0.42.0"
+  }
+}

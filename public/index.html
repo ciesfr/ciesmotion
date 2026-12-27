@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d12" />
+  <title>AM Template Studio — edit Alight Motion templates on the web</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">AM</div>
+      <div>
+        <div class="brand-title">Template Studio</div>
+        <div class="brand-sub">Alight Motion project preview &amp; media editor</div>
+      </div>
+    </div>
+    <form id="linkForm" class="link-form" autocomplete="off">
+      <input id="linkInput" type="url" placeholder="Paste an alight.link / Alight Motion share link or direct .zip URL" spellcheck="false" />
+      <button class="btn primary" type="submit" id="loadBtn">Load<span class="wide-only"> template</span></button>
+    </form>
+    <div class="top-actions">
+      <label class="btn ghost" for="fileInput">Open<span class="wide-only"> .zip / .xml</span></label>
+      <input id="fileInput" type="file" accept=".zip,.xml,application/zip,text/xml,application/xml" hidden />
+      <button class="btn ghost" id="demoBtn" type="button">Demo</button>
+      <button class="btn accent" id="exportBtn" type="button" disabled>Export<span class="wide-only"> project</span></button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="panel media-panel">
+      <div class="panel-head">
+        <h2>Media</h2>
+        <span class="pill" id="mediaCount">0</span>
+      </div>
+      <p class="hint" id="mediaHint">Load a template to see its image slots. Replace any picture and the preview updates instantly.</p>
+      <div id="mediaList" class="media-list"></div>
+    </aside>
+
+    <section class="stage">
+      <div class="stage-view" id="stageView">
+        <div class="canvas-box" id="canvasBox">
+          <canvas id="canvas" width="1080" height="1080"></canvas>
+          <div class="empty-state" id="emptyState">
+            <div class="empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></div>
+            <h3>Load an Alight Motion template</h3>
+            <p>Paste a share link above, open a project <code>.zip</code>, or drop it anywhere on this page.</p>
+            <p class="empty-sub">Then swap any photo from the Media panel and export the edited project.</p>
+          </div>
+        </div>
+      </div>
+      <div class="transport" id="transport" hidden>
+        <button class="icon-btn" id="prevFrame" title="Previous frame" aria-label="Previous frame">◀|</button>
+        <button class="icon-btn play" id="playBtn" title="Play or pause" aria-label="Play or pause">▶</button>
+        <button class="icon-btn" id="nextFrame" title="Next frame" aria-label="Next frame">|▶</button>
+        <input id="timeRange" class="time-range" type="range" min="0" max="1000" value="0" step="1" aria-label="Timeline" />
+        <span class="time-label" id="timeLabel">0:00.00 / 0:00.00</span>
+        <button class="icon-btn small" id="loopBtn" title="Loop playback" aria-label="Loop playback">↻</button>
+      </div>
+    </section>
+
+    <aside class="panel info-panel">
+      <div class="panel-head"><h2>Project</h2></div>
+      <div id="sceneInfo" class="scene-info">
+        <p class="hint">Scene details, effect coverage and export options appear here after loading.</p>
+      </div>
+      <div class="shortcuts">
+        <h3>Tips</h3>
+        <ul>
+          <li><kbd>Space</kbd> play / pause</li>
+          <li><kbd>←</kbd> / <kbd>→</kbd> step one frame</li>
+          <li>Drop a <code>.zip</code> or <code>.xml</code> anywhere</li>
+          <li>Replaced images are embedded on export</li>
+          <li><kbd>Space</kbd> also plays synced audio tracks</li>
+        </ul>
+      </div>
+      <p class="hint" style="margin-top:10px;font-size:11px;line-height:1.5">Effect shaders, easing, and motion math based on <a href="https://github.com/Comett1225/AbsentMotion" target="_blank" rel="noopener" style="color:inherit">AbsentMotion</a> by the AbsentMotion authors (Apache-2.0). Rendering by CanvasKit (Skia).</p>
+    </aside>
+  </main>
+
+  <div id="overlay" class="overlay" hidden>
+    <div class="overlay-card">
+      <div class="spinner"></div>
+      <div id="overlayText">Loading…</div>
+      <div id="overlaySub" class="overlay-sub"></div>
+    </div>
+  </div>
+  <div id="toast" class="toast" hidden></div>
+  <script src="/ck/canvaskit.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -91,7 +91,10 @@
     .panel h2 { font-size: 13px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.2; margin: 0; padding: 11px 14px; border-bottom: 1px solid var(--line); background: var(--panel-head); display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .panel h2 small { color: var(--muted); font-weight: 400; font-size: 11px; letter-spacing: 0; }
     .panel canvas { display: block; width: 100%; height: auto; aspect-ratio: 1 / 1; background: var(--canvas-bg); }
-    .note { color: var(--muted); font-size: 12px; line-height: 1.55; margin: 12px 0; max-width: 1100px; }
+    .note-details { margin: 12px 0; font-size: 12px; color: var(--muted); max-width: 1100px; }
+    .note-details summary { cursor: pointer; font-weight: 500; color: var(--text-2); width: fit-content; padding: 4px 0; }
+    .note-details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+    .note { color: var(--muted); font-size: 12px; line-height: 1.55; margin: 8px 0 0; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; font-variant-numeric: tabular-nums; }
     th { color: var(--muted); font-weight: 600; font-size: 11px; position: sticky; top: 0; background: var(--panel-head); z-index: 1; white-space: nowrap; }
@@ -117,7 +120,7 @@
 </head>
 <body>
   <header>
-    <h1>Reference vs website comparison <span class="brand-tag">ciesmotion</span></h1>
+    <h1>Reference vs website comparison</h1>
     <div class="row">
       <input id="linkInput" type="text" aria-label="Preset link" />
       <button id="loadBtn" class="primary" type="button">Load link</button>
@@ -142,9 +145,9 @@
     <div class="panels">
       <div class="panel"><h2>Reference <small>XML rules and real fonts</small></h2><canvas id="refCanvas" width="540" height="540"></canvas></div>
       <div class="panel"><h2>Website preview <small>Live app capture</small></h2><canvas id="siteCanvas" width="540" height="540"></canvas></div>
-      <div class="panel"><h2>Difference <small>Red missing, orange wrong</small></h2><canvas id="diffCanvas" width="540" height="540"></canvas></div>
+      <div class="panel"><h2>Difference <small>Red for missing, orange for wrong</small></h2><canvas id="diffCanvas" width="540" height="540"></canvas></div>
     </div>
-    <p class="note">Reference draws Alight XML timing, parent and group transforms, retimed inner scenes, bottom-to-top layer order, mask and exclude alpha blends, clipping masks, rounded corners, cover media fit, and font files from /api/fontfile. Blur, distortion, shake, motion blur, and text-transform shaders are not simulated in reference. Check Missing first, then review Wrong and Partial on shader-heavy frames against the previews above.</p>
+    <details class="note-details"><summary>How the comparison works</summary><p class="note">Reference draws Alight XML timing, transforms, group and inner-scene retiming, layer order, alpha masks, clipping masks, rounded corners, cover fit, and the preset's font files. It does not simulate blur, distortion, shake, motion blur, or text-transform shaders. Use Missing to find absent elements. Check Wrong and Partial against the previews above.</p></details>
     <div class="table-wrap">
       <table>
         <thead><tr><th>Layer ID</th><th>Tag</th><th>Label</th><th>Status</th><th>Owned px</th><th>Non-bg ref / site</th><th>Color match</th><th>Screen box (px)</th></tr></thead>

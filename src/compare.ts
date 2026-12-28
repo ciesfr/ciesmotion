@@ -256,11 +256,11 @@ const renderCompare = (timeMs: number) => enqueue(() => renderNow(timeMs));
 
 function renderCounts(c: Record<string, number>) {
   const labels: [string, string, string][] = [
-    ['missing', 'Missing in website', 'miss'],
-    ['wrong', 'Wrong content', 'wrong'],
-    ['partial', 'Partial / offset', 'part'],
+    ['missing', 'Missing', 'miss'],
+    ['wrong', 'Wrong', 'wrong'],
+    ['partial', 'Partial', 'part'],
     ['ok', 'Matching', 'ok'],
-    ['not-visible', 'Hidden / offscreen', 'idle'],
+    ['not-visible', 'Hidden', 'idle'],
   ];
   $('countsRow').innerHTML = labels.map(([k, label, cls]) => `<div class="count ${cls}"><b>${c[k] || 0}</b><span>${label}</span></div>`).join('');
 }
@@ -268,7 +268,7 @@ function renderCounts(c: Record<string, number>) {
 function renderTable() {
   const onlyMiss = ($('onlyMissing') as HTMLInputElement).checked;
   const rows = onlyMiss ? lastRows.filter(r => r.status === 'missing' || r.status === 'wrong') : lastRows;
-  const statusLabels: Record<string, string> = { missing: 'Missing', wrong: 'Wrong', partial: 'Partial', ok: 'Match', 'not-visible': 'Not visible' };
+  const statusLabels: Record<string, string> = { missing: 'Missing', wrong: 'Wrong', partial: 'Partial', ok: 'Matching', 'not-visible': 'Hidden' };
   $('layerBody').innerHTML = rows.map(r => `<tr class="row-${r.status}"><td>${r.id}</td><td>${escapeHtml(r.tag)}</td><td>${escapeHtml(r.label)}</td><td><span class="chip ${r.status}">${statusLabels[r.status] || escapeHtml(r.status)}</span></td><td>${r.ownedPx}</td><td>${(r.refNonBg * 100).toFixed(0)}% / ${(r.siteNonBg * 100).toFixed(0)}%</td><td>${(r.match * 100).toFixed(0)}%</td><td class="mono">${r.box}</td></tr>`).join('');
 }
 const escapeHtml = (v: unknown) => String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));

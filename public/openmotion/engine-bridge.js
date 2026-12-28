@@ -25,6 +25,46 @@
     return { family: 'Inter', weight: 600 };
   }
 
+  const importedFontCache = new Map();
+
+  function importedFontAlias(fname) {
+    let h = 5381;
+    const s = String(fname).toLowerCase();
+    for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+    return 'amfont_' + h.toString(36);
+  }
+
+  function ensureImportedFont(fname, files, style) {
+    const key = String(fname).toLowerCase() + '|' + (style || 'normal');
+    if (importedFontCache.has(key)) return importedFontCache.get(key);
+    const p = (async () => {
+      const alias = importedFontAlias(fname);
+      try {
+        let buf = null;
+        const want = String(fname).split(/[\\/]/).pop().toLowerCase();
+        for (const item of files || []) {
+          const base = String(item.name || '').split(/[\\/]/).pop().toLowerCase();
+          if (base && base === want && item.data && item.data.byteLength > 1000) { buf = item.data; break; }
+        }
+        if (!buf) {
+          const res = await fetch('/api/fontfile?name=' + encodeURIComponent(fname));
+          if (res.ok) buf = await res.arrayBuffer();
+        }
+        if (buf && buf.byteLength > 1000) {
+          const face = new FontFace(alias, buf, { weight: '100 900', style: style === 'italic' ? 'italic' : 'normal' });
+          await face.load();
+          document.fonts.add(face);
+          return { family: alias, real: true };
+        }
+      } catch (e) {}
+      const fallback = fontMapFor('imported?name=' + fname);
+      if (fallback) { await ensureFont(fallback); return { family: fallback.family, real: false }; }
+      return { family: 'sans-serif', real: false };
+    })();
+    importedFontCache.set(key, p);
+    return p;
+  }
+
   function ensureFont(mapped) {
     const key = mapped.family + '|' + mapped.weight;
     if (loadedFonts.has(key)) return loadedFonts.get(key);
@@ -101,7 +141,24 @@
       const fontById = new Map();
       const fontJobs = [];
       sourceToIds = new Map();
+      const radiusById = new Map();
+      try {
+        const xdoc = new DOMParser().parseFromString(xmlText, 'application/xml');
+        for (const el of Array.from(xdoc.querySelectorAll('shape'))) {
+          const cr = Array.from(el.children).find(c => c.tagName === 'property' && c.getAttribute('name') === 'cornerRadius');
+          if (!cr) continue;
+          let v = parseFloat(cr.getAttribute('value'));
+          if (!Number.isFinite(v)) { const kf = cr.querySelector('kf'); v = kf ? parseFloat(kf.getAttribute('v')) : NaN; }
+          const sz = Array.from(el.children).find(c => c.tagName === 'property' && c.getAttribute('name') === 'size');
+          const dims = sz ? (sz.getAttribute('value') || '').split(/[\s,]+/).map(Number) : [];
+          if (Number.isFinite(v)) radiusById.set(el.getAttribute('id'), { r: v, w: (dims[0] || 0) * 2 });
+        }
+      } catch (e) {}
       for (const l of scene.layers) {
+        if (l.type === 'shape' && l.amImport && l.amImport.sourceId) {
+          const rr = radiusById.get(l.amImport.sourceId);
+          if (rr && (!rr.w || Math.abs((+l.w || 0) - rr.w) < 4)) { l.radius = rr.r; if (l.kf) delete l.kf.radius; }
+        }
         l._amPlayErrorShown = true;
         if (l.type === 'audio') l.volume = 0;
         if (l.sourceRef) {
@@ -109,14 +166,30 @@
           arr.push(l.id);
           sourceToIds.set(l.sourceRef, arr);
         }
-        const mapped = fontMapFor(l.amImport && l.amImport.font);
-        if (mapped) {
-          fontById.set(l.id, mapped.family);
-          l.fontFamily = mapped.family;
-          fontJobs.push(ensureFont(mapped));
+        const rawFont = (l.amImport && l.amImport.font) || l.fontFamily || '';
+        if (l.type === 'text' && typeof rawFont === 'string' && rawFont.startsWith('imported?')) {
+          const m = rawFont.match(/[?&]name=([^&]+)/);
+          let fname = m ? m[1] : '';
+          try { fname = decodeURIComponent(fname); } catch (e) {}
+          if (fname) {
+            const wm = rawFont.match(/[?&]weight=(\d+)/);
+            if (wm) l.fontWeight = Number(wm[1]) || 400;
+            else if (!l.fontWeight) l.fontWeight = 400;
+            const style = l.fontStyle === 'italic' ? 'italic' : 'normal';
+            fontJobs.push(ensureImportedFont(fname, files || [], style).then(res => {
+              l.fontFamily = res.family;
+              fontById.set(l.id, res.family);
+            }));
+          }
+        } else if (l.type === 'text' && l.fontFamily) {
+          const fam = String(l.fontFamily).trim();
+          if (fam && !/^(sans-serif|serif|monospace|system-ui)$/i.test(fam)) {
+            fontJobs.push(ensureFont({ family: fam, weight: l.fontWeight || 400 }));
+          }
         }
       }
       await Promise.all(fontJobs);
+      clearGpuCache();
       __tick('fonts');
 
       __tick('beforeGpu');
@@ -207,4 +280,42 @@
       return targets.length;
     },
   };
+
+  const omRpcCanvas = document.createElement('canvas');
+  window.addEventListener('message', async (ev) => {
+    if (ev.origin !== location.origin) return;
+    const d = ev.data;
+    if (!d || typeof d !== 'object' || d.ciesOmRpc !== 1 || !ev.source) return;
+    const src = ev.source;
+    const reply = (ok, result, error) => {
+      try { src.postMessage(Object.assign({ ciesOmReply: 1, reqId: d.reqId, ok }, result !== undefined ? { result } : {}, error ? { error: String(error) } : {}), location.origin); } catch (e) {}
+    };
+    try {
+      if (d.op === 'load') {
+        const info = await window.OMBridge.load(String(d.xmlText || ''), Array.isArray(d.files) ? d.files : [], String(d.xmlName || 'project.xml'));
+        reply(true, info);
+      } else if (d.op === 'renderAt') {
+        window.OMBridge.renderAt(Number(d.tSec) || 0, !!d.playing, !!d.forceSeek);
+        reply(true, { rendered: true });
+      } else if (d.op === 'setMediaBytes') {
+        const n = await window.OMBridge.setMediaBytes(String(d.uri || ''), new Uint8Array(d.bytes || []), d.type);
+        reply(true, { count: n });
+      } else if (d.op === 'capture') {
+        window.OMBridge.renderAt(Number(d.tSec) || 0, false, true);
+        const glCanvas = window.renderer.canvas;
+        const w = Math.max(1, Math.round(Number(d.w) || 540)), h = Math.max(1, Math.round(Number(d.h) || 540));
+        omRpcCanvas.width = w; omRpcCanvas.height = h;
+        const c = omRpcCanvas.getContext('2d');
+        c.setTransform(1, 0, 0, 1, 0, 0);
+        c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+        c.clearRect(0, 0, w, h);
+        c.drawImage(glCanvas, 0, 0, w, h);
+        reply(true, { png: omRpcCanvas.toDataURL('image/png') });
+      } else {
+        reply(false, undefined, 'Unknown OM RPC op');
+      }
+    } catch (err) {
+      reply(false, undefined, String((err && err.message) || err) + ' | ' + String((err && err.stack) || '').slice(0, 900));
+    }
+  });
 })();

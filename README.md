@@ -31,7 +31,7 @@ CLANG=/path/to/clang++ bun run build:wasm
 
 Two renderers are available and chosen per file:
 
-- Alight Motion projects (XML with `amver` or `amplatform`, including share links and Alight `.zip` downloads) use the Open Motion WebGL engine. `src/omengine.ts` hosts Open Motion in an isolated same-origin iframe from `public/openmotion/` and places its WebGL canvas in the stage. Effects run as compiled WebGL shaders with layer and group result caching. If the WebGL context fails or a required effect shader fails to compile, `ciesmotion` falls back to CanvasKit.
+- Alight Motion projects (XML with `amver` or `amplatform`, including share links and Alight `.zip` downloads) use the Open Motion WebGL engine. `src/omengine.ts` hosts Open Motion in a same-origin iframe from `public/openmotion/` and sends it load, render, media replacement, and capture commands over `postMessage` RPC. Sending buffers by structured clone keeps all arrays and bridge calls inside the Open Motion iframe realm, and a coalesced render queue drops stale frames instead of backing up messages. Effects run as compiled WebGL shaders with layer and group result caching. If the WebGL context fails or a required effect shader fails to compile, `ciesmotion` shows a notice, records the reason on `document.body`'s `data-webgl-error` attribute, and falls back to CanvasKit.
 - Other XML files use the CanvasKit Skia renderer in `src/ckrender.ts`. It draws Skia paths, filters, gradients, masks, 3D cameras, models, particles, text shaped by HarfBuzz and SkParagraph, and 197 AbsentMotion SkSL effect definitions. If CanvasKit fails to load, `src/render.ts` draws with Canvas 2D.
 
 `src/effectdefs.ts` converts Alight parameter names and ranges through AbsentMotion's `foreign.json` for the CanvasKit renderer. All 288 Alight keys in `foreign.json` map to a native or SkSL path.
@@ -57,18 +57,42 @@ Export uses the input zip entries, not the preview renderer:
 - SHA-1 lines in `manifest.txt` are recomputed for replaced files.
 - Project XML is exported byte-for-byte unchanged.
 
-## Fonts on WebGL previews
+## Fonts on WebGL previews and reference renders
 
-Open Motion renders text with Canvas 2D fonts on WebGL layers. For `imported?name=` fonts missing from the project zip, the engine bridge maps known names to close Google Fonts loaded through `/api/font`:
+For `font="imported?name=..."` text layers, both the WebGL engine bridge and the reference renderer load the actual font file through `/api/fontfile?name=`:
 
-- `Extenda` maps to `Antonio`
-- `WestayScript` maps to `Dancing Script`
-- `The Philadelphia Story` maps to `Playfair Display`
-- `Cool` maps to `Permanent Marker`
-- `Jimmy Collins` maps to `Caveat`
-- Other missing imported fonts map to `Inter`
+1. If the project zip bundles a font file with the same filename, its bytes are used directly.
+2. Otherwise `server.ts` resolves the font on demand. It checks a small map of exact author packages on DaFont for common Alight fonts, then searches DaFont and downloads the matching package zip. It picks the entry matching the requested filename or stem and verifies TrueType or OpenType magic bytes. An OnlineWebFonts lookup runs only if DaFont finds nothing.
+3. Resolved font bytes are cached in server memory (up to 64 files) and served with CORS and cache headers. Browsers load them into `FontFace` under a per-filename family alias with weight range `100 900`.
 
-Installing real TTF files with the same names into the project zip is not required for preview, but Alight Motion itself will use the original fonts on the device.
+Font files are fetched at runtime and never committed to this repository. Many Alight fonts are demo or personal-use licenses that restrict redistribution, so bundling them would break their terms. If a specific font cannot be fetched, the bridge falls back to a close Google Font from `/api/font` so text still renders.
+
+Text weight defaults to 400 unless the XML `weight` attribute or `font` `weight=` parameter sets it. This matches Open Motion's `importAppearance` behavior. Standard non-imported font family names load through `/api/font`.
+
+## Reference vs website comparison
+
+Open `/compare.html` (or click Compare in the editor header) to compare a reference render against the live website preview at exact timestamps. It loads `somebody to you - @prstfaiz` by default, and you can paste another share link or open a `.zip` or `.xml` file. Pass `?url=` to preload a specific share link.
+
+The page shows three canvases and a per-layer table:
+
+- Reference (`src/refrender.ts`): Canvas 2D renderer using Alight XML timing and transform rules. It uses normalized `localTime`, destination-keyframe easing through `easing.wasm`, `LeadIn` on early location keyframes, conjugated-pivot transforms, parent composition, group inner-center mapping and group retiming, bottom-to-top XML paint order, `mask` (`destination-in`) and `exclude` (`destination-out`) blending, `clippingMask` runs, half-extent `size` rectangles, rounded corners, media cover fit, text wrapping, and the real font files loaded through `/api/fontfile`.
+- Website preview: the live editor loaded in a same-origin iframe. Each capture seeks and renders the project inside that iframe and returns a PNG data URL over `postMessage`, so cross-realm canvas or DOM transfers never occur.
+- Difference: pixel heatmap with red boxes and IDs for missing layers and orange boxes for wrong content.
+
+Each row in the table gives a layer's XML ID, tag, label or text, status, owned pixel count, non-background share on reference and website (website non-background is checked within 6 px so thin glyph strokes do not false-flag), color match share (best match within 3 px), and screen bounding box in output pixels. Status values are `missing` (reference has content and website draws almost nothing near it), `wrong` (website content is nearby but matches under 20 percent of pixels), `partial`, `ok`, and `not-visible`.
+
+Use the time slider, exact millisecond input, Play comparison, or Scan whole timeline. The Missing / wrong only checkbox filters the table.
+
+To generate a static report and PNG pairs from the command line with Playwright and Chromium at `/usr/bin/chromium`, run with `server.ts` on port 8000:
+
+```bash
+bun run compare
+node tools/compare-preset.mjs comparison-out "883,900,950,1000,1300,6500"
+```
+
+Set `COMPARE_URL` to point at a different server. The script writes `ref-*.png`, `site-*.png`, `diff-*.png`, `report.html`, and `summary.json` to `comparison-out/` (gitignored).
+
+The reference does not simulate SkSL blur, distortion, shake, motion blur, or text-transform shaders pixel for pixel. Use `missing` to find elements absent from the website, and inspect `wrong` and `partial` rows against the side-by-side images.
 
 ## Performance behavior
 
@@ -80,21 +104,24 @@ Installing real TTF files with the same names into the project zip is not requir
 
 ## Code layout
 
-- `server.ts` serves static files with optional gzip and two proxy endpoints. `/api/resolve` resolves Alight links to project zips while blocking private hosts and capping downloads at 256 MB. `/api/font` fetches and caches Google Fonts TTF files.
+- `server.ts` serves static files with optional gzip and three proxy endpoints. `/api/resolve` resolves Alight links to project zips while blocking private hosts and capping downloads at 256 MB. `/api/font` fetches and caches Google Fonts TTF files. `/api/fontfile` fetches and caches imported font files by filename.
 - `src/main.ts` owns UI state, loading, the transport loop, image replacement, audio lifecycle, and zip export.
-- `src/omengine.ts` wraps the Open Motion WebGL iframe and mounts its canvas safely across project swaps.
-- `public/openmotion/engine-bridge.js` is our bridge script inside the Open Motion iframe. It loads XML and zip media offline, maps missing fonts, mutes Open Motion audio, renders frames, and swaps image textures.
+- `src/omengine.ts` wraps the Open Motion WebGL iframe and talks to it over `postMessage` RPC. Renders are coalesced so only the newest pending frame is queued.
+- `public/openmotion/engine-bridge.js` is our bridge script inside the Open Motion iframe. It loads XML and zip media, loads real imported fonts via `/api/fontfile`, applies `cornerRadius` properties to rounded rectangles, mutes Open Motion audio, renders frames, swaps image textures, and answers RPC messages.
 - `src/ckrender.ts` is the CanvasKit renderer. `src/ck.ts` loads CanvasKit and fonts.
 - `src/effectdefs.ts` loads effect JSON and SkSL definitions and converts parameters.
 - `src/amxml.ts` parses scene XML and evaluates keyframes and value links.
 - `src/audio.ts` manages preview audio elements and pure timing math.
 - `src/models.ts` loads OBJ and glTF meshes. `src/textphysics.ts` runs the text rigid body solver.
 - `src/render.ts` is the Canvas 2D fallback. `src/zip.ts` reads and writes ZIP files with no dependencies.
+- `src/refrender.ts` implements the independent reference renderer for comparison frames.
+- `src/compare.ts` and `public/compare.html` drive the side-by-side comparison page. `tools/compare-preset.mjs` writes frame PNGs and an HTML report from the command line.
+- `src/main.ts` also listens for same-origin `postMessage` commands (`ciesMsg`) for zip or XML loading and frame capture. It replies with `postMessage` strings so callers never pass DOM nodes or cross-realm typed arrays across windows.
 
 ## Known limits
 
 - Audio inside nested group scenes does not play. Sound starts only after a user gesture because of browser autoplay rules. Browser builds compiled without an audio stack reject playback and the preview continues silently. Audio-less remote builds such as `blood-browser`'s current build have no `AudioContext` and reject even WAV playback.
-- Open Motion's WebGL preview uses Open Motion's layer model. Effects Open Motion cannot compile trigger automatic fallback to CanvasKit.
+- Open Motion's WebGL preview uses Open Motion's layer model. Effects Open Motion cannot compile trigger automatic fallback to CanvasKit. The CanvasKit fallback can misplace or omit grouped and masked Alight layers. Check `data-webgl-error` on `document.body` when that happens.
 - On a machine with no hardware GPU, headless browsers use SwiftShader (CPU-emulated WebGL), which runs far below hardware GPU frame rates. Real GPUs run the WebGL passes in hardware.
 - In the CanvasKit path, palette and threshold child textures are synthesized from parameters. Complex backdrop stacks can differ from Alight Motion's multi-pass graph. Text physics uses its own impulse solver, not dyn4j. Skinned models render in bind pose.
 - Exported XML keeps original `sig` attributes. Alight Motion's own importer was not tested here. If Alight Motion rejects replaced media on import, re-link media inside Alight Motion.

@@ -1,19 +1,54 @@
 import type { ZipEntries } from './zip';
 
-interface OmBridgeApi {
-  load(xmlText: string, files: { name: string; data: Uint8Array; type?: string }[], xmlName: string): Promise<{ layers: number; failedEffects: string[]; failures: string[] }>;
-  renderAt(tSec: number, playing: boolean, forceSeek: boolean): boolean;
-  setMediaBytes(uri: string, bytes: Uint8Array, type?: string): Promise<number>;
+interface OmInfo {
+  layers: number; failedEffects: string[]; failures: string[];
 }
 
 interface OmIframeWindow extends Window {
-  OMBridge?: OmBridgeApi;
+  OMBridge?: unknown;
   renderer?: { canvas: HTMLCanvasElement };
 }
 
 let iframePromise: Promise<OmIframeWindow> | null = null;
 let createSeq = 0;
 let loadQueue: Promise<unknown> = Promise.resolve();
+
+let omRpcSeq = 0;
+const omRpcPending = new Map<number, { win: WindowProxy; resolve: (v: any) => void; reject: (e: Error) => void; timer: number }>();
+let omListenerReady = false;
+
+function ensureOmRpcListener() {
+  if (omListenerReady) return;
+  omListenerReady = true;
+  window.addEventListener('message', (ev) => {
+    if (ev.origin !== location.origin) return;
+    const d = ev.data;
+    if (!d || typeof d !== 'object' || d.ciesOmReply !== 1) return;
+    const p = omRpcPending.get(d.reqId);
+    if (!p || ev.source !== p.win) return;
+    omRpcPending.delete(d.reqId);
+    clearTimeout(p.timer);
+    if (d.ok) p.resolve(d.result); else p.reject(new Error(String(d.error || 'Open Motion RPC failed')));
+  });
+}
+
+function omCall<T = any>(win: WindowProxy, msg: Record<string, unknown>, timeoutMs = 240000): Promise<T> {
+  ensureOmRpcListener();
+  const reqId = ++omRpcSeq;
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      if (omRpcPending.delete(reqId)) reject(new Error('Open Motion bridge RPC timed out (' + String(msg.op) + ')'));
+    }, timeoutMs);
+    omRpcPending.set(reqId, { win, resolve, reject, timer });
+    try {
+      win.postMessage({ ciesOmRpc: 1, reqId, ...msg }, location.origin);
+    } catch (e) {
+      clearTimeout(timer);
+      omRpcPending.delete(reqId);
+      reject(e as Error);
+    }
+  });
+}
 
 function mimeFor(name: string): string {
   const ext = name.toLowerCase().split('.').pop();
@@ -36,7 +71,7 @@ function mimeFor(name: string): string {
 
 function loadBridgeWindow(): Promise<OmIframeWindow> {
   if (iframePromise) return iframePromise;
-  iframePromise = new Promise((resolve, reject) => {
+  iframePromise = new Promise<OmIframeWindow>((resolve, reject) => {
     const iframe = document.createElement('iframe');
     iframe.src = '/openmotion/index.html';
     iframe.title = 'Open Motion WebGL engine';
@@ -62,19 +97,21 @@ function loadBridgeWindow(): Promise<OmIframeWindow> {
 
 export class OmEngine {
   static active: OmEngine | null = null;
+  private omWindow: OmIframeWindow;
   private omCanvas: HTMLCanvasElement;
   private ready = true;
   private disposed = false;
   private replacedByOm = false;
   private lastTimeMs = -1;
   private lastPlaying = false;
-  private bridge: OmBridgeApi;
+  private renderBusy = false;
+  private pendingRender: { tSec: number; playing: boolean; forceSeek: boolean } | null = null;
   private canvasEl: HTMLCanvasElement;
   private canvasBox: HTMLElement;
-  private info: { layers: number; failedEffects: string[]; failures: string[] };
+  private info: OmInfo;
 
-  private constructor(win: OmIframeWindow, bridge: OmBridgeApi, canvasEl: HTMLCanvasElement, canvasBox: HTMLElement, info: { layers: number; failedEffects: string[]; failures: string[] }) {
-    this.bridge = bridge;
+  private constructor(win: OmIframeWindow, canvasEl: HTMLCanvasElement, canvasBox: HTMLElement, info: OmInfo) {
+    this.omWindow = win;
     this.omCanvas = win.renderer!.canvas;
     this.canvasEl = canvasEl;
     this.canvasBox = canvasBox;
@@ -86,23 +123,42 @@ export class OmEngine {
     const task = loadQueue.then(async () => {
       const win = await loadBridgeWindow();
       if (mySeq !== createSeq) throw new Error('superseded WebGL load');
-      const bridge = win.OMBridge!;
       const files: { name: string; data: Uint8Array; type: string }[] = [];
       for (const [name, data] of entries) {
         if (/\.xml$/i.test(name) || name === 'manifest.txt') continue;
-        files.push({ name, data, type: mimeFor(name) });
+        const copy = new Uint8Array(data.byteLength);
+        copy.set(data);
+        files.push({ name, data: copy, type: mimeFor(name) });
       }
-      const info = await bridge.load(xmlText, files, xmlName);
+      const info = await omCall<OmInfo>(win, { op: 'load', xmlText, files, xmlName }, 240000);
       if (mySeq !== createSeq) throw new Error('superseded WebGL load');
-      return { win, bridge, info };
+      return { win, info };
     });
     loadQueue = task.catch(() => {});
-    const { win, bridge, info } = await task;
+    const { win, info } = await task;
     if (info.failedEffects.length) throw new Error(`WebGL renderer missing shaders: ${info.failedEffects.join(', ')}`);
-    return new OmEngine(win, bridge, canvasEl, canvasBox, info);
+    return new OmEngine(win, canvasEl, canvasBox, info);
   }
 
   static cancelPending(): void { createSeq++; }
+
+  private pumpRender(): void {
+    if (this.renderBusy || !this.pendingRender || this.disposed) return;
+    const args = this.pendingRender;
+    this.pendingRender = null;
+    this.renderBusy = true;
+    omCall(this.omWindow as unknown as WindowProxy, { op: 'renderAt', ...args }, 60000)
+      .catch(() => {})
+      .finally(() => {
+        this.renderBusy = false;
+        if (this.pendingRender && !this.disposed) this.pumpRender();
+      });
+  }
+
+  private sendRender(timeMs: number, playing: boolean, forceSeek: boolean): void {
+    this.pendingRender = { tSec: timeMs / 1000, playing, forceSeek };
+    this.pumpRender();
+  }
 
   mount(): void {
     if (this.disposed) return;
@@ -114,10 +170,11 @@ export class OmEngine {
     if (oldCanvas && oldCanvas !== this.omCanvas) oldCanvas.remove();
     this.omCanvas.style.cssText = 'display:block;width:100%;height:100%';
     if (this.omCanvas.parentElement !== this.canvasBox) this.canvasBox.appendChild(this.omCanvas);
-    this.bridge.renderAt(this.lastTimeMs >= 0 ? this.lastTimeMs / 1000 : 0, false, true);
+    this.lastTimeMs = this.lastTimeMs < 0 ? 0 : this.lastTimeMs;
+    this.sendRender(this.lastTimeMs, false, true);
   }
 
-  engineInfo(): { layers: number; failedEffects: string[]; failures: string[] } { return this.info; }
+  engineInfo(): OmInfo { return this.info; }
 
   readyForDraw(): boolean { return this.ready && !this.disposed; }
 
@@ -136,20 +193,30 @@ export class OmEngine {
     const forceSeek = jumped || !playing || playing !== this.lastPlaying;
     this.lastTimeMs = timeMs;
     this.lastPlaying = playing;
-    this.bridge.renderAt(timeMs / 1000, playing, forceSeek);
+    this.sendRender(timeMs, playing, forceSeek);
+  }
+
+  async capturePng(timeMs: number, outW: number, outH: number): Promise<string> {
+    if (this.disposed) throw new Error('WebGL renderer disposed');
+    this.lastTimeMs = timeMs;
+    const r = await omCall<{ png: string }>(this.omWindow as unknown as WindowProxy, { op: 'capture', tSec: timeMs / 1000, w: outW, h: outH }, 120000);
+    return r.png;
   }
 
   async setMediaBytes(uri: string, bytes: Uint8Array, type?: string): Promise<number> {
     if (this.disposed) return 0;
-    const n = await this.bridge.setMediaBytes(uri, bytes, type);
-    this.bridge.renderAt(this.lastTimeMs / 1000, this.lastPlaying, true);
-    return n;
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const r = await omCall<{ count: number }>(this.omWindow as unknown as WindowProxy, { op: 'setMediaBytes', uri, bytes: copy, type }, 60000);
+    this.sendRender(Math.max(0, this.lastTimeMs), this.lastPlaying, true);
+    return r.count;
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.ready = false;
+    this.pendingRender = null;
     if (!this.replacedByOm) {
       this.omCanvas.remove();
       this.canvasEl.style.display = '';

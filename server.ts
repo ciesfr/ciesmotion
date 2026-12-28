@@ -1,3 +1,4 @@
+import { readZip } from './src/zip';
 import { join, normalize, extname } from 'path';
 import { existsSync, statSync } from 'fs';
 
@@ -145,6 +146,134 @@ async function resolveFont(family: string, weight: number, italic: boolean): Pro
   return entry;
 }
 
+type FontFileHit = { body: Uint8Array; type: string };
+const importedFontCache = new Map<string, FontFileHit>();
+const importedFontInflight = new Map<string, Promise<FontFileHit | null>>();
+
+const FONT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+const KNOWN_DAFONT_SLUGS: Record<string, string> = {
+  'extenda-80-peta-trial.ttf': 'extenda',
+  'the philadelphia story.ttf': 'the_philadelphia_story',
+  'westayscript.ttf': 'westayscript',
+  'jimmy collins demo version.ttf': 'jimmy_collins',
+};
+
+const KNOWN_DIRECT_TTF: Record<string, string> = {
+  'cool.ttf': 'https://db.onlinewebfonts.com/t/48dc79e52c499c5472d147dadbf2567a.ttf',
+};
+
+function fontMime(b: Uint8Array): string | null {
+  if (b.length < 5000) return null;
+  if (b[0] === 0x00 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) return 'font/ttf';
+  const tag = String.fromCharCode(b[0], b[1], b[2], b[3]);
+  if (tag === 'OTTO') return 'font/otf';
+  if (tag === 'ttcf') return 'font/collection';
+  if (tag === 'wOFF') return 'font/woff';
+  if (tag === 'wOF2') return 'font/woff2';
+  return null;
+}
+
+async function fetchBytes(url: string, referer?: string): Promise<Uint8Array | null> {
+  try {
+    const u = new URL(url);
+    const okHosts = ['dl.dafont.com', 'www.dafont.com', 'files.dafonttop.com', 'db.onlinewebfonts.com'];
+    if (u.protocol !== 'https:' || !okHosts.includes(u.hostname)) return null;
+    const r = await fetch(u.toString(), {
+      headers: { 'user-agent': FONT_UA, ...(referer ? { referer } : {}) },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!r.ok) return null;
+    return new Uint8Array(await r.arrayBuffer());
+  } catch { return null; }
+}
+
+const normFontName = (s: string) => s.toLowerCase().replace(/\.(ttf|otf)$/i, '').replace(/[^a-z0-9]/g, '');
+
+async function fontFromDafontZip(slug: string, wantName: string): Promise<FontFileHit | null> {
+  if (!/^[a-z0-9_-]+$/.test(slug)) return null;
+  const zipBytes = await fetchBytes(`https://dl.dafont.com/dl/?f=${encodeURIComponent(slug)}`, 'https://www.dafont.com/');
+  if (!zipBytes) return null;
+  try {
+    const entries = await readZip(zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength));
+    const fonts: { name: string; data: Uint8Array }[] = [];
+    for (const [name, data] of entries) {
+      if (/\.(ttf|otf)$/i.test(name)) fonts.push({ name: name.split('/').pop() || name, data });
+    }
+    const wantBase = normFontName(wantName), wantStem = normFontName(wantName.replace(/\.[^.]+$/, ''));
+    const ordered = [
+      ...fonts.filter(f => normFontName(f.name) === wantBase),
+      ...fonts.filter(f => normFontName(f.name) !== wantBase && normFontName(f.name) === wantStem),
+      ...fonts.filter(f => normFontName(f.name) !== wantBase && normFontName(f.name) !== wantStem),
+    ];
+    for (const f of ordered) {
+      const type = fontMime(f.data);
+      if (type) return { body: f.data, type };
+    }
+  } catch {}
+  return null;
+}
+
+async function resolveImportedFontFile(rawName: string): Promise<FontFileHit | null> {
+  const base = rawName.split(/[\\/]/).pop()!.trim();
+  const key = base.toLowerCase();
+  const cached = importedFontCache.get(key);
+  if (cached) return cached;
+  if (importedFontInflight.has(key)) return importedFontInflight.get(key)!;
+  const job = (async (): Promise<FontFileHit | null> => {
+    const remember = (hit: FontFileHit) => {
+      if (importedFontCache.size >= 64) importedFontCache.delete(importedFontCache.keys().next().value!);
+      importedFontCache.set(key, hit);
+      return hit;
+    };
+
+    if (KNOWN_DIRECT_TTF[key]) {
+      const b = await fetchBytes(KNOWN_DIRECT_TTF[key]);
+      if (b) { const type = fontMime(b); if (type) return remember({ body: b, type }); }
+    }
+
+    const slugs: string[] = [];
+    if (KNOWN_DAFONT_SLUGS[key]) slugs.push(KNOWN_DAFONT_SLUGS[key]);
+    const stem = base.replace(/\.(ttf|otf)$/i, '');
+    const want = normFontName(stem);
+    try {
+      const sr = await fetch('https://www.dafont.com/search.php?q=' + encodeURIComponent(stem), { headers: { 'user-agent': FONT_UA }, signal: AbortSignal.timeout(12000) });
+      if (sr.ok) {
+        const html = await sr.text();
+        const found = [...html.matchAll(/href="([a-z0-9_]+)\.font"/g)].map(m => m[1]);
+        const uniq = [...new Set(found)];
+        uniq.sort((a, b) => {
+          const sa = normFontName(a), sb = normFontName(b);
+          const ra = sa === want ? 0 : (sa.startsWith(want) || want.startsWith(sa)) ? 1 : 2;
+          const rb = sb === want ? 0 : (sb.startsWith(want) || want.startsWith(sb)) ? 1 : 2;
+          return ra - rb;
+        });
+        for (const slug of uniq.slice(0, 4)) if (!slugs.includes(slug)) slugs.push(slug);
+      }
+    } catch {}
+
+    for (const slug of slugs) {
+      const hit = await fontFromDafontZip(slug, base);
+      if (hit) return remember(hit);
+    }
+
+    try {
+      const sr = await fetch('https://www.onlinewebfonts.com/search?q=' + encodeURIComponent(stem.replace(/[-_]+/g, ' ')), { headers: { 'user-agent': FONT_UA }, signal: AbortSignal.timeout(12000) });
+      if (sr.ok) {
+        const html = await sr.text();
+        const hashes = [...new Set([...html.matchAll(/\/download\/([0-9a-f]{24,})/g)].map(x => x[1]))].slice(0, 4);
+        for (const h of hashes) {
+          const b = await fetchBytes(`https://db.onlinewebfonts.com/t/${h}.ttf`, 'https://www.onlinewebfonts.com/');
+          if (b) { const type = fontMime(b); if (type) return remember({ body: b, type }); }
+        }
+      }
+    } catch {}
+    return null;
+  })();
+  importedFontInflight.set(key, job);
+  try { return await job; } finally { importedFontInflight.delete(key); }
+}
+
 const server = Bun.serve({
   port: PORT,
   async fetch(req) {
@@ -163,6 +292,16 @@ const server = Bun.serve({
       } catch (e) {
         return new Response((e as Error).message || 'Font fetch failed', { status: 502 });
       }
+    }
+    if (u.pathname === '/api/fontfile') {
+      if (req.method !== 'GET') return new Response('Method not allowed', { status: 405 });
+      const name = (u.searchParams.get('name') || '').trim();
+      if (!name || name.length > 128 || /[\0-\x1f]/.test(name)) return new Response('Invalid font name', { status: 400 });
+      const font = await resolveImportedFontFile(name);
+      if (!font) return new Response('Font not found', { status: 404, headers: { 'access-control-allow-origin': '*' } });
+      return new Response(font.body, {
+        headers: { 'content-type': font.type, 'access-control-allow-origin': '*', 'cache-control': 'public, max-age=86400' },
+      });
     }
     if (u.pathname === '/api/resolve') {
       if (req.method !== 'GET') return new Response('Method not allowed', { status: 405 });

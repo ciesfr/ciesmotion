@@ -4,11 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun build src/main.ts --outfile public/app.js --target browser --minify",
+    "build": "bun build src/main.ts --outfile public/app.js --target browser --minify --format=iife && bun build src/compare.ts --outfile public/compare.js --target browser --minify --format=iife",
     "dev": "bun run build && bun server.ts",
     "start": "bun server.ts",
     "test": "bun test",
-    "build:wasm": "bash wasm/build.sh"
+    "build:wasm": "bash wasm/build.sh",
+    "compare": "node tools/compare-preset.mjs"
   },
   "devDependencies": {
     "playwright-core": "^1.66.1"

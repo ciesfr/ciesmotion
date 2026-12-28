@@ -322,9 +322,11 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
     try {
       nextRenderer = await OmEngine.create(canvas, canvasBox, xmlText, entries, xmlName);
       nextKind = 'WebGL GPU';
+      document.body.removeAttribute('data-webgl-error');
     } catch (err) {
       canvas.style.display = '';
-      if (!stale()) console.warn('WebGL engine unavailable, using CanvasKit', err);
+      document.body.setAttribute('data-webgl-error', String((err as Error)?.stack || err).slice(0, 1500));
+      if (!stale()) { console.warn('WebGL engine unavailable, using CanvasKit', err); toast('WebGL preview unavailable, using Skia fallback', true); }
       nextRenderer = null;
     }
   }
@@ -844,5 +846,48 @@ async function boot() {
     await loadDemo();
   }
 }
+
+let compareCaptureCanvas: HTMLCanvasElement | null = null;
+window.addEventListener('message', (ev) => {
+  if (ev.origin !== location.origin) return;
+  const d = ev.data;
+  if (!d || typeof d !== 'object' || d.ciesMsg !== 1 || !ev.source) return;
+  const source = ev.source as WindowProxy;
+  const reply = (payload: Record<string, unknown>) => {
+    try { source.postMessage({ ciesReply: 1, reqId: d.reqId, ...payload }, location.origin); } catch {}
+  };
+  if (d.op === 'loadZip') {
+    const buf = d.buf as ArrayBuffer;
+    loadZipBuffer(buf, '').then(ok => reply({ ok }), err => reply({ ok: false, error: String((err as Error)?.message || err) }));
+  } else if (d.op === 'loadXml') {
+    loadXmlText(String(d.text || ''), String(d.name || 'project.xml')).then(() => reply({ ok: true }), err => reply({ ok: false, error: String((err as Error)?.message || err) }));
+  } else if (d.op === 'capture') {
+    void (async () => {
+      try {
+        pause();
+        const ms = Number(d.ms) || 0;
+        state.time = ms;
+        render();
+        const w = Number(d.w) || 540, h = Number(d.h) || 540;
+        if (state.renderer instanceof OmEngine) {
+          const png = await state.renderer.capturePng(ms, w, h);
+          reply({ ok: true, png, kind: state.rendererKind });
+          return;
+        }
+        const src = document.getElementById('canvas') as HTMLCanvasElement;
+        if (!compareCaptureCanvas) compareCaptureCanvas = document.createElement('canvas');
+        compareCaptureCanvas.width = w; compareCaptureCanvas.height = h;
+        const c = compareCaptureCanvas.getContext('2d')!;
+        c.setTransform(1, 0, 0, 1, 0, 0);
+        c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+        c.clearRect(0, 0, w, h);
+        if (src && src.width > 0 && src.height > 0) c.drawImage(src, 0, 0, w, h);
+        reply({ ok: true, png: compareCaptureCanvas.toDataURL('image/png'), kind: state.rendererKind });
+      } catch (err) {
+        reply({ ok: false, error: String((err as Error)?.message || err), stack: String((err as Error)?.stack || '').slice(0, 800) });
+      }
+    })();
+  }
+});
 
 boot();

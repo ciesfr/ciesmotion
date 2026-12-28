@@ -73,7 +73,7 @@
 window.__OMS_TEST__ = true;
 window.alert = function () {};
 try {
-  localStorage.setItem('oms_preview_quality', '1');
+  if (!localStorage.getItem('oms_preview_quality')) localStorage.setItem('oms_preview_quality', '1');
 } catch (e) {}
 if (navigator.serviceWorker) { navigator.serviceWorker.register = function () { return Promise.reject(new Error('service worker disabled in render engine')); }; }
 </script>
@@ -11810,7 +11810,7 @@ const OMSPreviewAdaptive=(()=>{
   return {factor:()=>factor,effectiveScale,recordFrame,observeCadence,beginTiming,endTiming,restore,
     stats:()=>({factor,ewmaMs:+ewmaMs.toFixed(2),budgetMs:lastFps?1000/lastFps:0,...stats})};
 })();
-window.omsPreviewAdaptive=OMSPreviewAdaptive;
+window.omsPreviewAdaptive=OMSPreviewAdaptive;window.omsSetPreviewQuality=omsSetPreviewQuality;window.omsPreviewQualityScale=omsPreviewQualityScale;window.omsPreviewQualityPreference=omsPreviewQualityPreference;
 
 // Owns the paused HTMLVideo seek listener/RAF lifecycle. MediaManager keeps the
 // existing public facade, while replacement, relink, restore, and disposal can

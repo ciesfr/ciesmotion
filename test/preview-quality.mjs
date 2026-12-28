@@ -47,9 +47,23 @@ try {
     };
   });
   assert.equal(engine.quality, '1', `expected full preview quality, got ${JSON.stringify(engine)}`);
-  assert.equal(engine.ignoredInStack.length, 4, `expected four ignored effects on the shape, got ${JSON.stringify(engine)}`);
-  assert.ok(engine.ignoredInStack.every(e => e.enabled === false), `ignored effects must be disabled, got ${JSON.stringify(engine)}`);
-  assert.equal(engine.ignoredRaw, 0, `ignored effects must be stripped from raw AM effects: ${JSON.stringify(engine)}`);
+  assert.equal(engine.ignoredInStack.length, 4, `expected four effects on the shape, got ${JSON.stringify(engine)}`);
+  assert.ok(engine.ignoredInStack.every(e => e.enabled === true), `effects must stay active, got ${JSON.stringify(engine)}`);
+  assert.equal(engine.ignoredRaw, 4, `effects must stay in raw AM effects: ${JSON.stringify(engine)}`);
+
+  const qualities = {};
+  for (const q of ['0.5', '0.25', '1']) {
+    await page.locator(`#previewQuality [data-quality="${q}"]`).click();
+    await page.waitForTimeout(350);
+    qualities[q] = await page.evaluate(() => {
+      const iframe = Array.from(document.querySelectorAll('iframe')).find(f => f.src.includes('/openmotion/'));
+      const w = iframe.contentWindow;
+      return { pref: w.omsPreviewQualityPreference?.(), scale: w.omsPreviewQualityScale?.(), stored: localStorage.getItem('oms_preview_quality') };
+    });
+  }
+  assert.equal(qualities['0.5'].scale, 0.5, `expected half preview quality, got ${JSON.stringify(qualities)}`);
+  assert.equal(qualities['0.25'].scale, 0.25, `expected quarter preview quality, got ${JSON.stringify(qualities)}`);
+  assert.equal(qualities['1'].scale, 1, `expected full preview quality, got ${JSON.stringify(qualities)}`);
 
   const cap = await page.evaluate(() => new Promise((resolve, reject) => {
     const iframe = Array.from(document.querySelectorAll('iframe')).find(f => f.src.includes('/openmotion/'));
@@ -78,7 +92,7 @@ try {
   });
   assert.deepEqual(after, { width: 1080, height: 1080, target: null }, `normal render must restore preview canvas size: ${JSON.stringify(after)}`);
   assert.equal(errors.length, 0, `page errors: ${errors.join('; ')}`);
-  console.log('preview-quality pass', JSON.stringify({ engine, cap: { w: cap.w, h: cap.h, len: cap.len, center: cap.center }, after }));
+  console.log('preview-quality pass', JSON.stringify({ engine, qualities, cap: { w: cap.w, h: cap.h, len: cap.len, center: cap.center }, after }));
 } finally {
   await browser.close();
 }

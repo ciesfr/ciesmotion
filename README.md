@@ -1,6 +1,6 @@
 # ciesmotion
 
-`ciesmotion` is a browser editor for Alight Motion template packages. Open an `alight.link` link, an Alight Motion share link, a `.zip` project zip, or a `.xml` file. Preview the project on a timeline, play synced audio, replace images in the Media panel, download an edited `.zip` with the new image bytes embedded and the XML unchanged, or export the video as an `.mp4` file.
+`ciesmotion` is a browser editor for Alight Motion template packages. Open an `alight.link` link, an Alight Motion share link, a `.zip` project zip, or a `.xml` file. Preview the project on a timeline with Full, Half, or Quarter preview quality, play synced audio, replace images and videos in the Media panel, edit text layers in the Text panel, download an edited `.zip` with the new media and text embedded, or export the video as an `.mp4` file.
 
 ## Run locally
 
@@ -24,7 +24,7 @@ CLANG=/path/to/clang++ bun run build:wasm
 
 1. Paste a share link and click Load template, or open a `.zip` or `.xml` file. Drop a file anywhere on the page to load it.
 2. Press Space or the play button to play the preview and audio tracks. Drag the timeline slider to seek.
-3. In the Media panel, click Replace on an image card to pick a replacement image. Click Reset on a card to restore its original bytes.
+3. In the Media panel, click Replace on an image or video card to swap that asset. Click Reset on a card to restore its original bytes. Edit any text layer in the Text panel under the media list. Use the Preview quality buttons in the Project panel to switch between Full, Half, and Quarter quality for the preview only.
 4. Click Export project or Download edited .zip to download the edited `.zip`.
 5. Click Export MP4 to download the rendered video as `.mp4`. Pick resolution, frame rate (30 fps by default for faster export, project fps up to 60 fps available), and whether to include the audio track. Click Start export and keep the tab open until the file downloads.
 
@@ -57,15 +57,16 @@ Audio behavior follows these rules:
 - Open Motion's own audio elements stay muted, so tracks never play twice.
 - Audio inside nested group scenes is not scheduled on the main timeline. Audio effects such as equalizers stay in XML and export but are not applied in preview.
 
-## Image replacement and export
+## Media and text editing and export
 
-Replacing an image updates the image resource in our project model and pushes the new bytes to the WebGL layer instances for that media URI. Layer texture caches clear and the current frame redraws immediately.
+Replacing an image or video updates the media resource in our project model and pushes the new bytes to the WebGL layer instances for that media URI. Video layers are rehydrated with the new source, texture and frame caches clear, and the current frame redraws immediately. Editing a text layer updates the matching preview layer and re-renders it.
 
 Export uses the input zip entries, not the preview renderer:
 
-- Replaced media entries are overwritten under their original filenames.
-- SHA-1 lines in `manifest.txt` are recomputed for replaced files.
-- Project XML is exported byte-for-byte unchanged.
+- Replaced image and video entries are overwritten under their original filenames.
+- Edited text layers rewrite only their `<content>` element in the project XML. Duplicate layer IDs are matched by occurrence order. When no text is edited, the XML is exported byte-for-byte unchanged.
+- SHA-1 lines in `manifest.txt` are recomputed for replaced media and an edited project XML when listed.
+- Preview quality (Full, Half, Quarter) affects the live preview only. MP4 export and comparison captures always render at full quality.
 
 ## Fonts on WebGL previews and reference renders
 
@@ -108,7 +109,7 @@ The reference does not simulate SkSL blur, distortion, shake, motion blur, or te
 
 - Alight projects render on WebGL instead of CPU Skia raster. Layer and group outputs are cached by `AMEffectGPU` between frames.
 - `server.ts` gzip-compresses static HTML, JS, CSS, JSON, and WASM files larger than 4 KB. The Open Motion engine HTML drops from 10.4 MB uncompressed to about 4 MB over the network, and shaders compile once per page session.
-- On software-only WebGL adapters such as SwiftShader, `public/openmotion/index.html` sets preview quality to `0.5` at startup. Hardware GPUs use Open Motion's auto quality setting.
+- Preview quality defaults to Full (100%) and can be switched between Full, Half (50%), and Quarter (25%) in the Project panel. The choice is stored locally and only affects the live preview. MP4 export and comparison captures force full quality.
 - On the CanvasKit path, a one-time SkSL speed benchmark lowers per-pass offscreen resolution on slow WebAssembly interpreters. Tile grids cull offscreen cells and motion blur uses fewer samples there.
 - Every project load checks a monotonic `loadVersion` counter, and `OmEngine.cancelPending()` invalidates queued WebGL loads. A slow project load cannot mount over a newer project you opened after it.
 
@@ -146,6 +147,8 @@ Browser tests use `playwright-core` and Chromium at `/usr/bin/chromium`. Start `
 
 ```bash
 node test/om-preview.mjs       # WebGL preview, audio play, live replace pixels, lossless zip export
+node test/preview-quality.mjs  # preview quality levels, effects active, native-resolution capture
+node test/edit-media-text.mjs  # text edits, duplicate IDs, video replacement, exported XML and manifest
 node test/mp4-export.mjs       # MP4 export dialog, H.264 and audio tracks, decoded video pixels and audio peak
 node test/audio-play.mjs       # CanvasKit path WAV playback, trim, gain, boundaries, seek, pause
 node test/native-color.mjs     # CanvasKit color filter matrix offsets (pixel checked)

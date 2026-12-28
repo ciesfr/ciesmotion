@@ -219,6 +219,20 @@ export class OmEngine {
     return r.count;
   }
 
+  async setText(xmlId: string, occurrence: number, text: string): Promise<number> {
+    if (this.disposed) return 0;
+    const r = await omCall<{ count: number }>(this.omWindow as unknown as WindowProxy, { op: 'setText', xmlId, occurrence, text }, 30000);
+    this.sendRender(Math.max(0, this.lastTimeMs), this.lastPlaying, true);
+    return r.count;
+  }
+
+  async setPreviewQuality(value: string): Promise<boolean> {
+    if (this.disposed) return false;
+    const r = await omCall<{ ok: boolean }>(this.omWindow as unknown as WindowProxy, { op: 'setPreviewQuality', value }, 30000);
+    this.sendRender(Math.max(0, this.lastTimeMs), this.lastPlaying, true);
+    return !!r.ok;
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;

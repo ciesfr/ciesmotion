@@ -109,13 +109,6 @@
         try { if (l.video) l.video.pause(); if (l.audio) l.audio.pause(); } catch (e) {}
       }
       const scene = window.XMLBridge.parse(xmlText, xmlName || 'project.xml');
-      const ignoredRaw = /com\.alightcreative\.effects\.(?:motionblur4|shake2|swing2|tile)["']/;
-      const isIgnoredFx = (id) => /(?:motionblur4|shake2|swing2|tile)$/.test(String(id || ''));
-      for (const l of scene.layers || []) {
-        if (l.amImport && Array.isArray(l.amImport.effects)) {
-          l.amImport.effects = l.amImport.effects.filter(x => !ignoredRaw.test(String(x)));
-        }
-      }
       __tick('parse');
       if (!scene.layers || !scene.layers.length) throw new Error('Project XML produced no layers');
 
@@ -213,11 +206,6 @@
         l._amPlayErrorShown = true;
         if (fontById.has(l.id)) l.fontFamily = fontById.get(l.id);
         if (l.type === 'audio') l.volume = 0;
-        if (Array.isArray(l.effectStack)) {
-          for (const e of l.effectStack) {
-            if (isIgnoredFx(e.specId) || isIgnoredFx(e.amEffect && e.amEffect.id)) e.enabled = false;
-          }
-        }
       }
       try { window.renderer.clearNativeExportTarget(); } catch (e) {}
 
@@ -259,7 +247,10 @@
         window.media.sync(tSec, !!playing, true, { forceSeek: true, interactiveScrub: !playing });
       }
       muteOmAudio();
-      window.renderer.render();
+      const r = window.renderer;
+      const wasExporting = r.exporting;
+      if (r._nativeExportTarget) r.exporting = true;
+      try { r.render(); } finally { r.exporting = wasExporting; }
       return true;
     },
 
@@ -280,22 +271,93 @@
       if (!targets.length) return 0;
       const blob = new Blob([new Uint8Array(bytes)], { type: type || 'image/png' });
       const url = URL.createObjectURL(blob);
+      const assetId = 'rep_asset_' + (++assetSeq) + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+      try {
+        window.mediaAssets.blobs.set(assetId, blob);
+        window.mediaAssets.sources.set(assetId, url);
+        window.mediaAssets.objectUrls && window.mediaAssets.objectUrls.set(assetId, url);
+      } catch (e) {}
+      const videoTargets = targets.filter(l => l.type === 'video' || l.video);
+      if (videoTargets.length) {
+        try { if (window.media && window.media.exitSharedPlaybackMode) window.media.exitSharedPlaybackMode({ restore: true }); } catch (e) {}
+        try { if (window.media && window.media.clearSharedVideoGroups) window.media.clearSharedVideoGroups({ keepProxies: false }); } catch (e) {}
+        for (const l of videoTargets) {
+          try { if (window.model && window.model.disposeLayerRuntime) window.model.disposeLayerRuntime(l); } catch (e) {}
+          l.assetId = assetId;
+          l.dataUrl = url;
+          l.frameCacheReady = false;
+          l.frameCacheTime = -1;
+          l._disposed = false;
+          try { window.model.hydrateLayer(l); } catch (e) {}
+          try { window.renderer.disposeTexture(l.id); } catch (e) {}
+          const texEntry = window.renderer.textures && window.renderer.textures.get(l.id);
+          if (texEntry) { texEntry.signature = null; texEntry.amSignature = null; texEntry._directImg = null; texEntry._gpuFastVideoSample = null; }
+          l.amEffectsRevision = (l.amEffectsRevision || 0) + 1;
+        }
+        const waitVid = (v) => new Promise((resolve) => {
+          if (!v || v.readyState >= 2) return resolve();
+          let done = false;
+          const ok = () => { if (!done) { done = true; resolve(); } };
+          ['loadeddata', 'canplay', 'error'].forEach(t => v.addEventListener(t, ok, { once: true }));
+          setTimeout(ok, 6000);
+          try { v.load(); } catch (e) { ok(); }
+        });
+        await Promise.all(videoTargets.map(l => waitVid(l.video)));
+        try { if (window.media && window.media.sync) window.media.sync(window.model.time || 0, false, true, { forceSeek: true }); } catch (e) {}
+        const refreshVideo = () => {
+          for (const l of videoTargets) {
+            try { window.renderer.disposeTexture(l.id); } catch (e) {}
+            try { if (l.video && typeof l.cacheVideoFrame === 'function') l.cacheVideoFrame(true); } catch (e) {}
+          }
+          clearGpuCache();
+          window.OMBridge._render(window.model.time || 0, false, true);
+        };
+        refreshVideo();
+        for (const l of videoTargets) {
+          if (l.video) l.video.addEventListener('seeked', refreshVideo, { once: true });
+        }
+        setTimeout(refreshVideo, 80);
+        return targets.length;
+      }
       const img = new Image();
       img.decoding = 'sync';
       img.src = url;
       await img.decode();
       for (const l of targets) {
-        const assetId = 'rep_asset_' + (++assetSeq) + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
         l.assetId = assetId;
         l.dataUrl = url;
         l.img = img;
-        try { window.mediaAssets.blobs.set(assetId, blob); window.mediaAssets.sources.set(assetId, url); window.mediaAssets.objectUrls && window.mediaAssets.objectUrls.set(assetId, url); } catch (e) {}
         const texEntry = window.renderer.textures && window.renderer.textures.get(l.id);
         if (texEntry) { texEntry.signature = null; texEntry.amSignature = null; texEntry._directImg = null; }
         l.amEffectsRevision = (l.amEffectsRevision || 0) + 1;
       }
       clearGpuCache();
       window.renderer.render();
+      return targets.length;
+    },
+
+    setPreviewQuality(value) {
+      if (typeof window.omsSetPreviewQuality !== 'function') return false;
+      window.omsSetPreviewQuality(String(value));
+      if (window.renderer && typeof window.renderer.render === 'function') window.renderer.render();
+      return true;
+    },
+
+    setText(xmlId, occurrence, text) {
+      const matches = window.model.layers.filter(l => l.type === 'text' && l.amImport && String(l.amImport.sourceId) === String(xmlId));
+      const ordered = matches.slice().reverse();
+      const idx = Math.max(0, Math.floor(Number(occurrence) || 0));
+      const targets = ordered[idx] ? [ordered[idx]] : (matches.length === 1 ? matches : []);
+      if (!targets.length) return 0;
+      for (const l of targets) {
+        l.text = text;
+        if (l.amImport) l.amImport.text = text;
+        delete l._omsAMTextLayout;
+        try { window.renderer.disposeTexture(l.id); } catch (e) {}
+        l.amEffectsRevision = (l.amEffectsRevision || 0) + 1;
+      }
+      clearGpuCache();
+      if (window.renderer && typeof window.renderer.render === 'function') window.renderer.render();
       return targets.length;
     },
   };
@@ -320,6 +382,12 @@
       } else if (d.op === 'setMediaBytes') {
         const n = await window.OMBridge.setMediaBytes(String(d.uri || ''), new Uint8Array(d.bytes || []), d.type);
         reply(true, { count: n });
+      } else if (d.op === 'setText') {
+        const n = window.OMBridge.setText(String(d.xmlId || ''), Number(d.occurrence) || 0, String(d.text ?? ''));
+        reply(true, { count: n });
+      } else if (d.op === 'setPreviewQuality') {
+        const ok = window.OMBridge.setPreviewQuality(String(d.value || '1'));
+        reply(true, { ok });
       } else if (d.op === 'captureRaw' || d.op === 'capture') {
         const tSec = Number(d.tSec) || 0;
         const w = Math.max(1, Math.round(Number(d.w) || 540)), h = Math.max(1, Math.round(Number(d.h) || 540));

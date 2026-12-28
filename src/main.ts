@@ -1,6 +1,6 @@
 import { exportMp4, decodeAudioTracksForExport, mixPcmTracks, ExportCancelledError } from './mp4export';
 import { readZip, writeZip, type ZipEntries } from './zip';
-import { parseScene, flattenLayers, type MediaDecl, type Scene } from './amxml';
+import { parseScene, flattenLayers, type Layer, type MediaDecl, type Scene } from './amxml';
 import { Renderer, mediaFilename, type MediaResource } from './render';
 import { CkRenderer } from './ckrender';
 import { initCanvasKit, prefetchSceneFonts, registerImportedFont } from './ck';
@@ -9,6 +9,7 @@ import { parseModelFile, type ModelMesh, type OpenEntry } from './models';
 import { initEasing } from './easing';
 import { AudioEngine, type AudioSourceInfo } from './audio';
 import { OmEngine } from './omengine';
+import { replaceTextContent } from './xmledit';
 
 interface MediaEntry {
   uri: string;
@@ -20,12 +21,24 @@ interface MediaEntry {
   res: MediaResource;
   originalBytes?: Uint8Array;
   originalUrl?: string;
+  originalThumb?: string;
   replaced: boolean;
   replacedBytes?: Uint8Array;
   replacedName?: string;
   replacedType?: string;
+  replacedUrl?: string;
   thumb?: string;
   layerCount: number;
+}
+
+interface TextEntry {
+  textIndex: number;
+  id: string;
+  occurrence: number;
+  layer: Layer;
+  original: string;
+  value: string;
+  edited: boolean;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -49,15 +62,23 @@ const overlayText = $('overlayText');
 const overlaySub = $('overlaySub');
 const toastEl = $('toast');
 const linkInput = $<HTMLInputElement>('linkInput');
+const textSection = $('textSection');
+const textCount = $('textCount');
+const textHint = $('textHint');
+const textList = $('textList');
+const qualityRow = $('previewQuality');
 
 interface State {
   scene: Scene | null;
   entries: ZipEntries | null;
+  xmlText: string;
   xmlName: string;
   media: Map<string, MediaEntry>;
   list: MediaEntry[];
+  texts: TextEntry[];
   renderer: { resize(w: number, h: number, dpr?: number): void; draw(t: number, playing: boolean): void; dispose?(): void } | null;
   rendererKind: 'Skia/WASM' | 'WebGL GPU' | 'Canvas 2D';
+  previewQuality: number;
   time: number;
   playing: boolean;
   loop: boolean;
@@ -67,9 +88,16 @@ interface State {
   audio: AudioEngine | null;
 }
 
+function storedPreviewQuality(): number {
+  try {
+    const v = Number(localStorage.getItem('oms_preview_quality'));
+    return v === 0.5 || v === 0.25 ? v : 1;
+  } catch { return 1; }
+}
+
 const state: State = {
-  scene: null, entries: null, xmlName: 'project.xml', media: new Map(), list: [],
-  renderer: null, rendererKind: 'Canvas 2D', time: 0, playing: false, loop: true, raf: 0, lastTs: 0, objectUrls: [], audio: null,
+  scene: null, entries: null, xmlText: '', xmlName: 'project.xml', media: new Map(), list: [], texts: [],
+  renderer: null, rendererKind: 'Canvas 2D', previewQuality: storedPreviewQuality(), time: 0, playing: false, loop: true, raf: 0, lastTs: 0, objectUrls: [], audio: null,
 };
 
 let toastTimer = 0;
@@ -94,6 +122,7 @@ function cleanUpMedia() {
   state.audio = null;
   for (const m of state.list) {
     if (m.originalUrl) URL.revokeObjectURL(m.originalUrl);
+    if (m.replacedUrl) URL.revokeObjectURL(m.replacedUrl);
   }
   for (const m of state.media.values()) {
     if (m.res.kind === 'video' && m.res.video) { m.res.video.pause(); m.res.video.removeAttribute('src'); m.res.video.load(); }
@@ -179,6 +208,38 @@ function makeThumb(image: ImageBitmap | HTMLImageElement, w: number, h: number):
   try { return c.toDataURL('image/jpeg', 0.72); } catch { return ''; }
 }
 
+function makeVideoThumb(video: HTMLVideoElement, w: number, h: number): string {
+  try {
+    const size = 104;
+    const c = document.createElement('canvas');
+    c.width = size; c.height = size;
+    const ctx = c.getContext('2d');
+    if (!ctx || !video.videoWidth || !video.videoHeight) return '';
+    const scale = Math.max(size / (w || video.videoWidth), size / (h || video.videoHeight));
+    const dw = (w || video.videoWidth) * scale, dh = (h || video.videoHeight) * scale;
+    ctx.drawImage(video, (size - dw) / 2, (size - dh) / 2, dw, dh);
+    return c.toDataURL('image/jpeg', 0.72);
+  } catch { return ''; }
+}
+
+function waitForVideo(video: HTMLVideoElement, name: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (video.readyState >= 2 && video.videoWidth > 0) return resolve();
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      video.removeEventListener('loadeddata', ok);
+      video.removeEventListener('error', fail);
+    };
+    const ok = () => { if (settled) return; settled = true; cleanup(); resolve(); };
+    const fail = () => { if (settled) return; settled = true; cleanup(); reject(new Error(`Could not decode ${name}`)); };
+    const timer = window.setTimeout(() => { if (settled) return; settled = true; cleanup(); reject(new Error(`${name} took too long to load`)); }, 15000);
+    video.addEventListener('loadeddata', ok);
+    video.addEventListener('error', fail);
+    video.load();
+  });
+}
+
 function makeVideoResource(uri: string, filename: string, url: string): MediaResource {
   const v = document.createElement('video');
   v.muted = true;
@@ -200,6 +261,8 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   const myVersion = expectedVersion ?? ++loadVersion;
   const stale = () => myVersion !== loadVersion;
   showOverlay('Parsing project…');
+  for (const timer of textPushTimers.values()) clearTimeout(timer);
+  textPushTimers.clear();
   cleanUpMedia();
   pause();
   const scene = parseScene(xmlText);
@@ -207,6 +270,15 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   const uris = new Map<string, { decl?: MediaDecl; hint?: string; layerCount: number }>();
   for (const d of scene.media) uris.set(d.uri, { decl: d, layerCount: 0 });
   const allLayers = flattenLayers(scene);
+  const textSeen = new Map<string, number>();
+  const texts: TextEntry[] = [];
+  let textOrdinal = 0;
+  for (const l of allLayers) {
+    if (l.tag !== 'text' || !l.text) continue;
+    const occ = textSeen.get(l.id) || 0;
+    textSeen.set(l.id, occ + 1);
+    texts.push({ textIndex: textOrdinal++, id: l.id, occurrence: occ, layer: l, original: l.text.content, value: l.text.content, edited: false });
+  }
   for (const l of allLayers) {
     if (l.fillImage) {
       const e = uris.get(l.fillImage) ?? { hint: 'image', layerCount: 0 };
@@ -247,6 +319,7 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
           const res: MediaResource = { uri, kind: 'image', filename, image: img.image, width: img.width, height: img.height, missing: false };
           me.originalRes = res; me.res = res;
           me.thumb = makeThumb(img.image, img.width, img.height);
+          me.originalThumb = me.thumb;
         } else if (kind === 'video') {
           const type = decl?.type || guessType(filename);
           const blob = new Blob([bytes as BlobPart], { type });
@@ -254,6 +327,12 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
           state.objectUrls.push(url);
           const res = makeVideoResource(uri, filename, url);
           me.originalRes = res; me.res = res;
+          if (res.video) {
+            try { await waitForVideo(res.video, filename); } catch { }
+            if (res.video.videoWidth) { res.width = res.video.videoWidth; res.height = res.video.videoHeight; }
+            me.thumb = makeVideoThumb(res.video, res.width, res.height);
+            me.originalThumb = me.thumb;
+          }
         }
       } catch (err) {
         console.warn('media decode failed', uri, err);
@@ -267,9 +346,11 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   if (stale()) return false;
   state.scene = scene;
   state.entries = entries;
+  state.xmlText = xmlText;
   state.xmlName = xmlName;
   state.media = media;
   state.list = [...media.values()].filter((m) => m.kind === 'image' || m.kind === 'video');
+  state.texts = texts;
   state.time = 0;
   await effectsReady;
   if (stale()) return false;
@@ -386,7 +467,9 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   if (sourceLabel) linkInput.value = sourceLabel;
 
   renderMediaList();
+  renderTextList();
   renderInfo();
+  updateQualityUi();
   resizeCanvas();
   hideOverlay();
   return true;
@@ -402,9 +485,11 @@ function renderMediaList() {
     mediaList.innerHTML = '';
     return;
   }
-  mediaHint.textContent = images.length
-    ? 'Drop a photo onto a card or click Replace.'
-    : 'Only video or audio assets here. Image slots can be swapped.';
+  mediaHint.textContent = videos.length && !images.length
+    ? 'Drop a video onto a card or click Replace.'
+    : videos.length
+      ? 'Drop a photo or video onto a card or click Replace.'
+      : 'Drop a photo onto a card or click Replace.';
 
   const card = (m: MediaEntry, idx: number) => {
     const isImage = m.kind === 'image';
@@ -413,10 +498,9 @@ function renderMediaList() {
     const kindBadge = isImage ? '' : '<span class="badge vid">video</span>';
     const thumb = m.thumb ? `<img src="${m.thumb}" alt="" />` : `<span class="noimg">${isImage ? 'IMG' : 'VID'}</span>`;
     const layers = m.layerCount > 0 ? `${m.layerCount} layer${m.layerCount === 1 ? '' : 's'}` : (isImage ? 'asset' : '');
-    const replaceBtn = isImage
-      ? `<label class="btn small">Replace<input type="file" accept="image/*" data-replace="${idx}" hidden /></label><button class="btn small reset" data-reset="${idx}" type="button">Reset</button>`
-      : '';
-    return `<div class="media-card${m.replaced ? ' replaced' : ''}">
+    const accept = isImage ? 'image/*' : 'video/*';
+    const replaceBtn = `<label class="btn small">Replace<input type="file" accept="${accept}" data-replace="${idx}" data-kind="${m.kind}" hidden /></label><button class="btn small reset" data-reset="${idx}" type="button">Reset</button>`;
+    return `<div class="media-card${m.replaced ? ' replaced' : ''}" data-media-kind="${m.kind}">
       <div class="thumb">${thumb}</div>
       <div class="meta">
         <div class="mname" title="${escapeAttr(m.res.filename || m.filename)}">${escapeHtml(m.replaced && m.replacedName ? m.replacedName : (m.res.filename || m.filename))}</div>
@@ -428,12 +512,95 @@ function renderMediaList() {
   mediaList.innerHTML = images.map((m) => card(m, state.list.indexOf(m))).join('') + videos.map((m) => card(m, state.list.indexOf(m))).join('');
 }
 
+function renderTextList() {
+  if (!state.scene) return;
+  if (!state.texts.length) {
+    textSection.hidden = true;
+    textCount.textContent = '0';
+    textList.innerHTML = '';
+    return;
+  }
+  textSection.hidden = false;
+  textCount.textContent = String(state.texts.length);
+  textHint.textContent = 'Edit any text layer. Changes update the preview and exported project.';
+  textList.innerHTML = state.texts.map((t, idx) => {
+    const rawLabel = t.layer.label;
+    const title = rawLabel && rawLabel !== t.id && rawLabel !== 'text' ? rawLabel : `Text ${idx + 1}`;
+    return `<div class="text-card${t.edited ? ' edited' : ''}" data-text-card="${idx}">
+      <div class="text-meta"><span class="tname" title="${escapeAttr(title)}">${escapeHtml(title)}</span><span class="badge ok text-edited">edited</span></div>
+      <textarea class="text-input" data-text-edit="${idx}" rows="2" spellcheck="false" aria-label="Edit ${escapeAttr(title)}">${escapeHtml(t.value)}</textarea>
+      <div class="text-actions"><button class="btn small reset" data-text-reset="${idx}" type="button">Reset</button></div>
+    </div>`;
+  }).join('');
+}
+
+const textPushTimers = new Map<number, number>();
+
+function editedTextCount(): number {
+  return state.texts.filter((t) => t.edited).length;
+}
+
+function hasProjectEdits(): boolean {
+  return state.list.some((m) => m.replaced) || editedTextCount() > 0;
+}
+
+function pushTextToPreview(t: TextEntry) {
+  if (state.renderer instanceof OmEngine) {
+    void state.renderer.setText(t.id, t.occurrence, t.value).then(() => render()).catch((err) => console.warn('Live text update failed', err));
+  } else {
+    requestRender();
+  }
+}
+
+function flushTextEdit(idx: number) {
+  const timer = textPushTimers.get(idx);
+  if (timer !== undefined) { clearTimeout(timer); textPushTimers.delete(idx); }
+  const t = state.texts[idx];
+  if (t) pushTextToPreview(t);
+}
+
+function updateTextCardState(idx: number) {
+  const card = document.querySelector<HTMLElement>(`[data-text-card="${idx}"]`);
+  if (card) card.classList.toggle('edited', !!state.texts[idx]?.edited);
+}
+
+function applyTextInput(idx: number, value: string, immediate = false) {
+  const t = state.texts[idx];
+  if (!t) return;
+  t.value = value;
+  t.edited = value !== t.original;
+  if (t.layer.text) t.layer.text.content = value;
+  updateTextCardState(idx);
+  renderInfo();
+  const prev = textPushTimers.get(idx);
+  if (prev !== undefined) clearTimeout(prev);
+  if (immediate) { flushTextEdit(idx); return; }
+  textPushTimers.set(idx, window.setTimeout(() => { textPushTimers.delete(idx); pushTextToPreview(t); }, 160));
+}
+
+function resetText(idx: number) {
+  const t = state.texts[idx];
+  if (!t || !t.edited) return;
+  const prev = textPushTimers.get(idx);
+  if (prev !== undefined) { clearTimeout(prev); textPushTimers.delete(idx); }
+  t.value = t.original;
+  t.edited = false;
+  if (t.layer.text) t.layer.text.content = t.original;
+  const input = document.querySelector<HTMLTextAreaElement>(`[data-text-edit="${idx}"]`);
+  if (input) input.value = t.original;
+  updateTextCardState(idx);
+  renderInfo();
+  pushTextToPreview(t);
+  toast('Restored original text');
+}
+
 function renderInfo() {
   const s = state.scene;
   if (!s) return;
   const unsupported = sceneUnsupportedEffects(s);
   const dur = (s.totalTime / 1000).toFixed(2);
   const replaced = state.list.filter((m) => m.replaced).length;
+  const textEdited = editedTextCount();
   const imgCount = state.list.filter((m) => m.kind === 'image').length;
   const vidCount = state.list.filter((m) => m.kind === 'video').length;
   const rows: [string, string][] = [
@@ -444,19 +611,30 @@ function renderInfo() {
     ['Source', s.am.startsWith('com.alightcreative') ? 'Alight Motion' : (s.am || 'Unknown')],
     ['Renderer', state.rendererKind],
   ];
-  if (replaced) rows.push(['Edited', `${replaced} image${replaced === 1 ? '' : 's'} replaced`]);
+  const editParts: string[] = [];
+  if (replaced) editParts.push(`${replaced} media replaced`);
+  if (textEdited) editParts.push(`${textEdited} text${textEdited === 1 ? '' : 's'} edited`);
+  if (editParts.length) rows.push(['Edited', editParts.join(', ')]);
   const unsupportedHtml = unsupported.length
     ? `<div class="chips">${unsupported.map((u) => `<span class="chip warn" title="Kept in export, skipped in preview">${escapeHtml(u.name)} ×${u.count}</span>`).join('')}</div>
        <p class="hint">Effects above stay in the exported XML. The web preview skips them.</p>`
     : `<div class="chips"><span class="chip ok">All effects previewed</span></div>`;
+  const canExport = hasProjectEdits();
+  const exportHint = !canExport
+    ? 'Replace media or edit text to enable export.'
+    : replaced && textEdited
+      ? 'Media and text edits are included in the zip.'
+      : replaced
+        ? 'Replaced media is embedded in the zip. The XML is unchanged.'
+        : 'Text edits are written to the project XML in the zip.';
   sceneInfo.innerHTML = `
     <div class="title">${escapeHtml(s.title)}</div>
     ${rows.map(([k, v]) => `<div class="row"><span class="k">${k}</span><span class="v">${escapeHtml(v)}</span></div>`).join('')}
     <h3>Effects</h3>
     ${unsupportedHtml}
     <div class="export-row">
-      <button class="btn accent" id="exportBtn2" type="button" ${state.list.some((m) => m.replaced) ? '' : 'disabled'}>Export edited .zip</button>
-      <span class="hint">${state.list.some((m) => m.replaced) ? 'Replaced photos are embedded in the zip. The XML is unchanged.' : 'Replace a photo to enable export.'}</span>
+      <button class="btn accent" id="exportBtn2" type="button" ${canExport ? '' : 'disabled'}>Export edited .zip</button>
+      <span class="hint">${exportHint}</span>
     </div>`;
   const b = document.getElementById('exportBtn2');
   if (b) b.addEventListener('click', exportProject);
@@ -467,6 +645,33 @@ function escapeHtml(s: string): string {
 }
 function escapeAttr(s: string): string { return escapeHtml(s); }
 
+function qualityLabel(q: number): string {
+  return q === 0.25 ? 'Quarter' : q === 0.5 ? 'Half' : 'Full';
+}
+
+function updateQualityUi() {
+  qualityRow.hidden = !state.scene;
+  qualityRow.querySelectorAll<HTMLButtonElement>('[data-quality]').forEach((btn) => {
+    const active = Math.abs(Number(btn.dataset.quality) - state.previewQuality) < 0.001;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+    btn.disabled = !state.scene;
+  });
+}
+
+async function setPreviewQuality(value: number) {
+  state.previewQuality = value === 0.5 || value === 0.25 ? value : 1;
+  updateQualityUi();
+  try { localStorage.setItem('oms_preview_quality', String(state.previewQuality)); } catch { }
+  if (state.renderer instanceof OmEngine) {
+    try { await state.renderer.setPreviewQuality(String(state.previewQuality)); } catch (err) { console.warn('Preview quality change failed', err); }
+  } else {
+    resizeCanvas();
+  }
+  render();
+  toast(`Preview quality set to ${qualityLabel(state.previewQuality)}`);
+}
+
 function resizeCanvas() {
   const s = state.scene;
   if (!s || !state.renderer) return;
@@ -476,12 +681,13 @@ function resizeCanvas() {
   let w = availW, h = w / ratio;
   if (h > availH) { h = availH; w = h * ratio; }
   const cssW = `${Math.round(w)}px`, cssH = `${Math.round(h)}px`;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const quality = state.renderer instanceof OmEngine ? 1 : state.previewQuality;
+  const dpr = Math.min(2, window.devicePixelRatio || 1) * quality;
   const targetCW = Math.max(1, Math.round(w * dpr)), targetCH = Math.max(1, Math.round(h * dpr));
   if (canvasBox.style.width === cssW && canvasBox.style.height === cssH && canvas.width === targetCW && canvas.height === targetCH && ((state.renderer as any).readyForDraw?.() ?? true)) { render(); return; }
   canvasBox.style.width = cssW;
   canvasBox.style.height = cssH;
-  state.renderer.resize(w, h);
+  state.renderer.resize(w, h, dpr);
   render();
 }
 
@@ -542,37 +748,81 @@ function togglePlay() { if (state.playing) { pause(); render(); } else play(); }
 
 async function replaceMedia(idx: number, file: File) {
   const me = state.list[idx];
-  if (!me || me.kind !== 'image') return;
+  if (!me) return;
+  const kind = me.kind;
   try {
-    showOverlay('Processing image…', file.name);
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const type = file.type || guessType(file.name);
-    const img = await decodeImage(bytes, type);
-    state.objectUrls.push(img.url);
-    me.res = { uri: me.uri, kind: 'image', filename: file.name, image: img.image, width: img.width, height: img.height, missing: false };
-    me.replaced = true;
-    me.replacedBytes = bytes;
-    me.replacedName = file.name;
-    me.replacedType = type;
-    me.thumb = makeThumb(img.image, img.width, img.height);
-    if (state.renderer instanceof OmEngine) {
-      try { await state.renderer.setMediaBytes(me.uri, me.replacedBytes, me.replacedType); } catch (err) { console.warn('Live media swap failed', err); }
+    if (kind === 'image') {
+      if (!file.type.startsWith('image/') && !/\.(png|jpe?g|webp|gif|svg|bmp)$/i.test(file.name)) throw new Error('Choose an image file');
+      showOverlay('Processing image…', file.name);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const type = file.type || guessType(file.name);
+      const img = await decodeImage(bytes, type);
+      state.objectUrls.push(img.url);
+      if (me.replacedUrl) { URL.revokeObjectURL(me.replacedUrl); me.replacedUrl = undefined; }
+      me.res = { uri: me.uri, kind: 'image', filename: file.name, image: img.image, width: img.width, height: img.height, missing: false };
+      me.replaced = true;
+      me.replacedBytes = bytes;
+      me.replacedName = file.name;
+      me.replacedType = type;
+      me.replacedUrl = img.url;
+      me.thumb = makeThumb(img.image, img.width, img.height);
+      if (state.renderer instanceof OmEngine) {
+        try { await state.renderer.setMediaBytes(me.uri, me.replacedBytes, me.replacedType); } catch (err) { console.warn('Live media swap failed', err); }
+      }
+      renderMediaList();
+      renderInfo();
+      render();
+      hideOverlay();
+      toast(`Replaced with ${file.name}`);
+      return;
     }
-    renderMediaList();
-    renderInfo();
-    render();
-    hideOverlay();
-    toast(`Replaced with ${file.name}`);
+    if (kind === 'video') {
+      const type = file.type || guessType(file.name);
+      if (!type.startsWith('video/') && !/\.(mp4|m4v|webm|mov)$/i.test(file.name)) throw new Error('Choose a video file');
+      showOverlay('Processing video…', file.name);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type }));
+      state.objectUrls.push(url);
+      const res = makeVideoResource(me.uri, file.name, url);
+      await waitForVideo(res.video!, file.name);
+      res.width = res.video!.videoWidth || res.width;
+      res.height = res.video!.videoHeight || res.height;
+      if (me.replacedUrl) {
+        try { me.res.video?.pause(); me.res.video?.removeAttribute('src'); me.res.video?.load(); } catch { }
+        URL.revokeObjectURL(me.replacedUrl);
+      }
+      me.res = res;
+      me.replaced = true;
+      me.replacedBytes = bytes;
+      me.replacedName = file.name;
+      me.replacedType = type;
+      me.replacedUrl = url;
+      me.thumb = makeVideoThumb(res.video!, res.width, res.height);
+      if (state.renderer instanceof OmEngine) {
+        try { await state.renderer.setMediaBytes(me.uri, me.replacedBytes, me.replacedType); } catch (err) { console.warn('Live video swap failed', err); }
+      }
+      renderMediaList();
+      renderInfo();
+      render();
+      hideOverlay();
+      toast(`Replaced with ${file.name}`);
+    }
   } catch (err) {
     hideOverlay();
-    toast(`Could not use that image: ${(err as Error).message}`, true);
+    toast(`Could not use that ${kind === 'video' ? 'video' : 'image'}: ${(err as Error).message}`, true);
   }
 }
 
 function resetMedia(idx: number) {
   const me = state.list[idx];
   if (!me || !me.replaced) return;
+  if (me.replacedUrl) {
+    try { me.res.video?.pause(); me.res.video?.removeAttribute('src'); me.res.video?.load(); } catch { }
+    URL.revokeObjectURL(me.replacedUrl);
+    me.replacedUrl = undefined;
+  }
   me.res = me.originalRes;
+  me.thumb = me.originalThumb;
   me.replaced = false;
   me.replacedBytes = undefined;
   me.replacedName = undefined;
@@ -585,7 +835,7 @@ function resetMedia(idx: number) {
   renderMediaList();
   renderInfo();
   render();
-  toast('Restored original image');
+  toast(me.kind === 'video' ? 'Restored original video' : 'Restored original image');
 }
 
 function sanitizeName(name: string): string {
@@ -743,13 +993,21 @@ async function exportProject() {
     const entries: ZipEntries = new Map();
     for (const [k, v] of state.entries) entries.set(k, v);
     const replacedNames: { oldName: string; newName: string; bytes: Uint8Array }[] = [];
+    let editedXml = state.xmlText;
+    for (const t of state.texts) {
+      if (!t.edited) continue;
+      editedXml = replaceTextContent(editedXml, t.textIndex, t.value);
+    }
+    if (editedXml !== state.xmlText) {
+      const xmlBytes = new TextEncoder().encode(editedXml);
+      entries.set(state.xmlName, xmlBytes);
+      replacedNames.push({ oldName: state.xmlName, newName: state.xmlName, bytes: xmlBytes });
+    }
     for (const m of state.list) {
       if (!m.replaced || !m.replacedBytes) continue;
       const target = m.entryName || m.decl?.filename || mediaFilename(m.uri);
       entries.set(target, m.replacedBytes);
       replacedNames.push({ oldName: target, newName: target, bytes: m.replacedBytes });
-    }
-    if (!entries.has(state.xmlName)) {
     }
     // Refresh SHA-1 hashes in manifest.txt when present so Alight Motion accepts the package.
     if (entries.has('manifest.txt') && replacedNames.length) {
@@ -941,6 +1199,22 @@ function wireEvents() {
     const t = (e.target as HTMLElement).closest('[data-reset]') as HTMLElement | null;
     if (t) resetMedia(Number(t.dataset.reset));
   });
+  textList.addEventListener('input', (e) => {
+    const t = e.target as HTMLTextAreaElement;
+    if (t.matches('textarea[data-text-edit]')) applyTextInput(Number(t.dataset.textEdit), t.value);
+  });
+  textList.addEventListener('change', (e) => {
+    const t = e.target as HTMLTextAreaElement;
+    if (t.matches('textarea[data-text-edit]')) applyTextInput(Number(t.dataset.textEdit), t.value, true);
+  });
+  textList.addEventListener('click', (e) => {
+    const t = (e.target as HTMLElement).closest('[data-text-reset]') as HTMLElement | null;
+    if (t) resetText(Number(t.dataset.textReset));
+  });
+  qualityRow.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest('[data-quality]') as HTMLButtonElement | null;
+    if (btn && !btn.disabled) void setPreviewQuality(Number(btn.dataset.quality));
+  });
   mediaList.addEventListener('dragover', (e) => {
     document.body.classList.remove('dragging');
     const cardEl = (e.target as HTMLElement).closest('.media-card') as HTMLElement | null;
@@ -964,8 +1238,14 @@ function wireEvents() {
     e.preventDefault();
     e.stopPropagation();
     const input = cardEl.querySelector<HTMLInputElement>('input[data-replace]');
-    if (!input) { toast('Only image cards accept photo drops'); return; }
-    if (!f.type.startsWith('image/') && !/\.(png|jpe?g|webp)$/i.test(f.name)) {
+    if (!input) { toast('Only media cards can be replaced'); return; }
+    const kind = input.dataset.kind || cardEl.dataset.mediaKind || 'image';
+    if (kind === 'video') {
+      if (!f.type.startsWith('video/') && !/\.(mp4|m4v|webm|mov)$/i.test(f.name)) {
+        toast('Drop a video file onto a video card', true);
+        return;
+      }
+    } else if (!f.type.startsWith('image/') && !/\.(png|jpe?g|webp|gif|svg|bmp)$/i.test(f.name)) {
       toast('Drop a photo file onto an image card', true);
       return;
     }

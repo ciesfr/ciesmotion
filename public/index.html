@@ -26,6 +26,7 @@
       <input id="fileInput" type="file" accept=".zip,.xml,application/zip,text/xml,application/xml" hidden />
       <button class="btn ghost" id="demoBtn" type="button">Demo</button>
       <a class="btn ghost" href="/compare.html" target="_blank" rel="noopener" style="text-decoration:none;display:inline-flex;align-items:center">Compare</a>
+      <button class="btn" id="exportMp4Btn" type="button" disabled>Export MP4</button>
       <button class="btn accent" id="exportBtn" type="button" disabled>Export<span class="wide-only"> project</span></button>
     </div>
   </header>
@@ -88,6 +89,31 @@
       <div id="overlaySub" class="overlay-sub"></div>
     </div>
   </div>
+  <dialog id="mp4Dialog" class="mp4-dialog">
+    <div id="mp4Options">
+      <h3 class="mp4-title">Export MP4 video</h3>
+      <label class="mp4-field">Resolution
+        <select id="mp4Size"></select>
+      </label>
+      <label class="mp4-field">Frame rate
+        <select id="mp4Fps"></select>
+      </label>
+      <label class="mp4-check"><input type="checkbox" id="mp4Audio" checked /> Include audio track</label>
+      <p class="hint" id="mp4Hint">Exports the full timeline frame by frame with audio. Long videos can take a few minutes on slow GPUs.</p>
+      <div class="mp4-actions">
+        <button class="btn ghost" id="mp4CloseBtn" type="button">Close</button>
+        <button class="btn accent" id="mp4StartBtn" type="button">Start export</button>
+      </div>
+    </div>
+    <div id="mp4ProgressBox" hidden>
+      <h3 class="mp4-title">Exporting MP4</h3>
+      <progress id="mp4ProgressBar" class="mp4-progress" value="0" max="100"></progress>
+      <p id="mp4ProgressText" class="hint">Preparing...</p>
+      <div class="mp4-actions">
+        <button class="btn ghost" id="mp4CancelBtn" type="button">Cancel export</button>
+      </div>
+    </div>
+  </dialog>
   <div id="toast" class="toast" hidden></div>
   <script src="/ck/canvaskit.js"></script>
   <script src="/app.js"></script>

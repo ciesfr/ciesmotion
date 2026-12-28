@@ -196,6 +196,13 @@ export class OmEngine {
     this.sendRender(timeMs, playing, forceSeek);
   }
 
+  async captureRaw(timeMs: number, outW: number, outH: number): Promise<Uint8Array> {
+    if (this.disposed) throw new Error('WebGL renderer disposed');
+    this.lastTimeMs = timeMs;
+    const r = await omCall<{ pixels: ArrayBuffer; w: number; h: number }>(this.omWindow as unknown as WindowProxy, { op: 'captureRaw', tSec: timeMs / 1000, w: outW, h: outH }, 120000);
+    return new Uint8Array(r.pixels);
+  }
+
   async capturePng(timeMs: number, outW: number, outH: number): Promise<string> {
     if (this.disposed) throw new Error('WebGL renderer disposed');
     this.lastTimeMs = timeMs;

@@ -1,6 +1,6 @@
 # ciesmotion
 
-`ciesmotion` is a browser editor for Alight Motion template packages. Open an `alight.link` link, an Alight Motion share link, a `.zip` project zip, or a `.xml` file. Preview the project on a timeline, play synced audio, replace images in the Media panel, and download an edited `.zip` with the new image bytes embedded and the XML unchanged.
+`ciesmotion` is a browser editor for Alight Motion template packages. Open an `alight.link` link, an Alight Motion share link, a `.zip` project zip, or a `.xml` file. Preview the project on a timeline, play synced audio, replace images in the Media panel, download an edited `.zip` with the new image bytes embedded and the XML unchanged, or export the video as an `.mp4` file.
 
 ## Run locally
 
@@ -26,6 +26,7 @@ CLANG=/path/to/clang++ bun run build:wasm
 2. Press Space or the play button to play the preview and audio tracks. Drag the timeline slider to seek.
 3. In the Media panel, click Replace on an image card to pick a replacement image. Click Reset on a card to restore its original bytes.
 4. Click Export project or Download edited .zip to download the edited `.zip`.
+5. Click Export MP4 to download the rendered video as `.mp4`. Pick resolution, frame rate (30 fps by default for faster export, project fps up to 60 fps available), and whether to include the audio track. Click Start export and keep the tab open until the file downloads.
 
 ## Preview engines
 
@@ -35,6 +36,15 @@ Two renderers are available and chosen per file:
 - Other XML files use the CanvasKit Skia renderer in `src/ckrender.ts`. It draws Skia paths, filters, gradients, masks, 3D cameras, models, particles, text shaped by HarfBuzz and SkParagraph, and 197 AbsentMotion SkSL effect definitions. If CanvasKit fails to load, `src/render.ts` draws with Canvas 2D.
 
 `src/effectdefs.ts` converts Alight parameter names and ranges through AbsentMotion's `foreign.json` for the CanvasKit renderer. All 288 Alight keys in `foreign.json` map to a native or SkSL path.
+
+## MP4 video export
+
+Export MP4 renders the timeline offline frame by frame instead of recording playback in real time, so slow GPUs or software WebGL do not drop frames or change playback speed. Video frames are encoded with WebCodecs `VideoEncoder` to H.264 (`avc1`, High profile preferred, falling back through Main and Baseline profiles when supported) and muxed with `mp4-muxer` into a standard `isom` MP4 with fast-start metadata.
+
+- For WebGL projects each frame is rendered inside the Open Motion iframe via `renderAt` and read back as raw RGBA pixels over `postMessage` with a transferable `ArrayBuffer`. CanvasKit projects draw the current frame onto a 2D canvas in the page.
+- Audio tracks are decoded with `AudioContext.decodeAudioData` and mixed offline into 48 kHz stereo PCM (`mixPcmTracks` in `src/mp4export.ts`), using the same `audioSpecForLayer` and `computeAudioFrame` rules as preview playback: clip windows, `inTime`/`outTime`, `speed`, `gain` curves, looping, and a 2 ms fade at clip edges. The mix is encoded with `AudioEncoder` to AAC (`mp4a.40.2`) when the browser supports AAC encoding, and to Opus in MP4 (`opus` track) when AAC encoding is unavailable, for example on open-source Linux Chromium builds. Chrome, Edge, Firefox, and VLC play both. If the browser supports neither AAC nor Opus encoding, the MP4 is exported without an audio track.
+- Cancellation stops between frames or during encoder queue waits, closes encoders cleanly, and restores the previous preview timestamp.
+- `mp4-muxer` (MIT, Copyright (c) 2023 Vanilagy) is bundled into `public/app.js`. Its license text is in `THIRD_PARTY_NOTICES.txt`.
 
 ## Audio playback
 
@@ -114,6 +124,7 @@ The reference does not simulate SkSL blur, distortion, shake, motion blur, or te
 - `src/audio.ts` manages preview audio elements and pure timing math.
 - `src/models.ts` loads OBJ and glTF meshes. `src/textphysics.ts` runs the text rigid body solver.
 - `src/render.ts` is the Canvas 2D fallback. `src/zip.ts` reads and writes ZIP files with no dependencies.
+- `src/mp4export.ts` handles MP4 encoding (`mp4-muxer`, WebCodecs H.264 and AAC or Opus) and offline audio mixing.
 - `src/refrender.ts` implements the independent reference renderer for comparison frames.
 - `src/compare.ts` and `public/compare.html` drive the side-by-side comparison page. `tools/compare-preset.mjs` writes frame PNGs and an HTML report from the command line.
 - `src/main.ts` also listens for same-origin `postMessage` commands (`ciesMsg`) for zip or XML loading and frame capture. It replies with `postMessage` strings so callers never pass DOM nodes or cross-realm typed arrays across windows.
@@ -124,6 +135,7 @@ The reference does not simulate SkSL blur, distortion, shake, motion blur, or te
 - Open Motion's WebGL preview uses Open Motion's layer model. Effects Open Motion cannot compile trigger automatic fallback to CanvasKit. The CanvasKit fallback can misplace or omit grouped and masked Alight layers. Check `data-webgl-error` on `document.body` when that happens.
 - On a machine with no hardware GPU, headless browsers use SwiftShader (CPU-emulated WebGL), which runs far below hardware GPU frame rates. Real GPUs run the WebGL passes in hardware.
 - In the CanvasKit path, palette and threshold child textures are synthesized from parameters. Complex backdrop stacks can differ from Alight Motion's multi-pass graph. Text physics uses its own impulse solver, not dyn4j. Skinned models render in bind pose.
+- MP4 audio is Opus in MP4 on browsers without WebCodecs AAC encoding. Players that reject Opus inside MP4 (some Apple native players) can still play AAC MP4s exported from Safari or Chrome with AAC support, or play the file in Chrome or VLC. Export renders every frame with a seek, so exports take longer than real-time playback on software WebGL. MP4 export on browsers without `VideoEncoder` H.264 support reports an error instead of downloading a broken file.
 - Exported XML keeps original `sig` attributes. Alight Motion's own importer was not tested here. If Alight Motion rejects replaced media on import, re-link media inside Alight Motion.
 
 ## Tests
@@ -134,6 +146,7 @@ Browser tests use `playwright-core` and Chromium at `/usr/bin/chromium`. Start `
 
 ```bash
 node test/om-preview.mjs       # WebGL preview, audio play, live replace pixels, lossless zip export
+node test/mp4-export.mjs       # MP4 export dialog, H.264 and audio tracks, decoded video pixels and audio peak
 node test/audio-play.mjs       # CanvasKit path WAV playback, trim, gain, boundaries, seek, pause
 node test/native-color.mjs     # CanvasKit color filter matrix offsets (pixel checked)
 node test/race-load.mjs        # overlapping project loads

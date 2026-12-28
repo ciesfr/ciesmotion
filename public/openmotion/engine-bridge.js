@@ -282,13 +282,14 @@
   };
 
   const omRpcCanvas = document.createElement('canvas');
+  const omRpcCtx = omRpcCanvas.getContext('2d', { willReadFrequently: true });
   window.addEventListener('message', async (ev) => {
     if (ev.origin !== location.origin) return;
     const d = ev.data;
     if (!d || typeof d !== 'object' || d.ciesOmRpc !== 1 || !ev.source) return;
     const src = ev.source;
-    const reply = (ok, result, error) => {
-      try { src.postMessage(Object.assign({ ciesOmReply: 1, reqId: d.reqId, ok }, result !== undefined ? { result } : {}, error ? { error: String(error) } : {}), location.origin); } catch (e) {}
+    const reply = (ok, result, error, transfer) => {
+      try { src.postMessage(Object.assign({ ciesOmReply: 1, reqId: d.reqId, ok }, result !== undefined ? { result } : {}, error ? { error: String(error) } : {}), location.origin, transfer || []); } catch (e) {}
     };
     try {
       if (d.op === 'load') {
@@ -300,6 +301,16 @@
       } else if (d.op === 'setMediaBytes') {
         const n = await window.OMBridge.setMediaBytes(String(d.uri || ''), new Uint8Array(d.bytes || []), d.type);
         reply(true, { count: n });
+      } else if (d.op === 'captureRaw') {
+        window.OMBridge.renderAt(Number(d.tSec) || 0, false, true);
+        const glCanvas = window.renderer.canvas;
+        const w = Math.max(1, Math.round(Number(d.w) || 540)), h = Math.max(1, Math.round(Number(d.h) || 540));
+        omRpcCanvas.width = w; omRpcCanvas.height = h;
+        omRpcCtx.setTransform(1, 0, 0, 1, 0, 0);
+        omRpcCtx.globalAlpha = 1; omRpcCtx.globalCompositeOperation = 'source-over';
+        omRpcCtx.drawImage(glCanvas, 0, 0, w, h);
+        const data = omRpcCtx.getImageData(0, 0, w, h).data;
+        reply(true, { pixels: data.buffer, w, h }, undefined, [data.buffer]);
       } else if (d.op === 'capture') {
         window.OMBridge.renderAt(Number(d.tSec) || 0, false, true);
         const glCanvas = window.renderer.canvas;

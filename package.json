@@ -15,6 +15,7 @@
     "playwright-core": "^1.66.1"
   },
   "dependencies": {
-    "canvaskit-wasm": "^0.42.0"
+    "canvaskit-wasm": "^0.42.0",
+    "mp4-muxer": "^5.2.2"
   }
 }

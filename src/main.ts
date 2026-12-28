@@ -1,3 +1,4 @@
+import { exportMp4, decodeAudioTracksForExport, mixPcmTracks, ExportCancelledError } from './mp4export';
 import { readZip, writeZip, type ZipEntries } from './zip';
 import { parseScene, flattenLayers, type MediaDecl, type Scene } from './amxml';
 import { Renderer, mediaFilename, type MediaResource } from './render';
@@ -6,7 +7,7 @@ import { initCanvasKit, prefetchSceneFonts, registerImportedFont } from './ck';
 import { prefetchSceneEffects, prefetchEffectImages, sceneUnsupportedEffects } from './effectdefs';
 import { parseModelFile, type ModelMesh, type OpenEntry } from './models';
 import { initEasing } from './easing';
-import { AudioEngine } from './audio';
+import { AudioEngine, type AudioSourceInfo } from './audio';
 import { OmEngine } from './omengine';
 
 interface MediaEntry {
@@ -42,6 +43,7 @@ const mediaCount = $('mediaCount');
 const mediaHint = $('mediaHint');
 const sceneInfo = $('sceneInfo');
 const exportBtn = $<HTMLButtonElement>('exportBtn');
+const exportMp4Btn = $<HTMLButtonElement>('exportMp4Btn');
 const overlay = $('overlay');
 const overlayText = $('overlayText');
 const overlaySub = $('overlaySub');
@@ -378,6 +380,7 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   emptyState.classList.add('hidden');
   transport.hidden = false;
   exportBtn.disabled = false;
+  exportMp4Btn.disabled = false;
   timeRange.max = String(Math.max(1, scene.totalTime));
   timeRange.value = '0';
   if (sourceLabel) linkInput.value = sourceLabel;
@@ -587,6 +590,144 @@ async function sha1Hex(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
 }
 
+function currentAudioSourceInfo(src: string): AudioSourceInfo | undefined {
+  const scene = state.scene, entries = state.entries;
+  if (!scene || !entries) return undefined;
+  const decl = scene.media.find((d) => d.uri === src);
+  const entry = findEntry(entries, src, decl);
+  const bytes = entry ? entries.get(entry) : undefined;
+  if (bytes?.length) return { bytes, type: decl?.type || guessType(decl?.filename || src) };
+  if (/^https?:\/\//i.test(src)) return { externalUrl: src };
+  return undefined;
+}
+
+let mp4CancelSignal: { cancelled: boolean } | null = null;
+let mp4Exporting = false;
+
+function openMp4Dialog() {
+  const scene = state.scene;
+  if (!scene || mp4Exporting) return;
+  pause();
+  const dialog = $('mp4Dialog') as HTMLDialogElement;
+  const sizeSel = $('mp4Size') as HTMLSelectElement;
+  sizeSel.innerHTML = '';
+  const scales = [1, 0.75, 0.5];
+  const seen = new Set<string>();
+  for (const s of scales) {
+    let w = Math.round((scene.width * s) / 2) * 2, h = Math.round((scene.height * s) / 2) * 2;
+    const cap = 1920 / Math.max(w, h);
+    if (cap < 1) { w = Math.max(2, Math.floor((w * cap) / 2) * 2); h = Math.max(2, Math.floor((h * cap) / 2) * 2); }
+    const key = w + 'x' + h;
+    if (seen.has(key) || w < 2 || h < 2) continue;
+    seen.add(key);
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = `${w} × ${h}${s === 1 ? ' (full size)' : ''}`;
+    sizeSel.appendChild(opt);
+  }
+  const fpsSel = $('mp4Fps') as HTMLSelectElement;
+  const projFps = Math.min(60, Math.max(24, Math.round(scene.fps)));
+  const fpsList = [...new Set([30, projFps])].sort((a, b) => a - b);
+  fpsSel.innerHTML = fpsList.map(f => `<option value="${f}">${f} fps${f === 30 ? ' (faster)' : ''}</option>`).join('');
+  fpsSel.value = '30';
+  const hasAudio = scene.layers.some(l => l.tag === 'audio' && l.audioSrc);
+  const audioCb = $('mp4Audio') as HTMLInputElement;
+  audioCb.checked = hasAudio;
+  audioCb.disabled = !hasAudio;
+  ($('mp4Options') as HTMLElement).hidden = false;
+  ($('mp4ProgressBox') as HTMLElement).hidden = true;
+  ($('mp4ProgressBar') as HTMLProgressElement).value = 0;
+  $('mp4ProgressText').textContent = 'Preparing...';
+  dialog.showModal();
+}
+
+async function runMp4Export() {
+  if (mp4Exporting || !state.scene || !state.renderer) return;
+  const scene = state.scene;
+  const sizeVal = ($('mp4Size') as HTMLSelectElement).value.split('x').map(Number);
+  const w = Math.max(2, sizeVal[0] || scene.width), h = Math.max(2, sizeVal[1] || scene.height);
+  const fps = Number(($('mp4Fps') as HTMLSelectElement).value) || 30;
+  const includeAudio = ($('mp4Audio') as HTMLInputElement).checked;
+
+  mp4Exporting = true;
+  const cancelSignal = { cancelled: false };
+  mp4CancelSignal = cancelSignal;
+  ($('mp4Options') as HTMLElement).hidden = true;
+  ($('mp4ProgressBox') as HTMLElement).hidden = false;
+  const bar = $('mp4ProgressBar') as HTMLProgressElement;
+  const text = $('mp4ProgressText');
+  bar.value = 0;
+
+  pause();
+  const savedTime = state.time;
+  exportBtn.disabled = true;
+  exportMp4Btn.disabled = true;
+
+  let localCanvas: HTMLCanvasElement | null = null;
+  const renderFrame = async (ms: number, fw: number, fh: number): Promise<Uint8Array> => {
+    state.time = ms;
+    if (state.renderer instanceof OmEngine) {
+      return await state.renderer.captureRaw(ms, fw, fh);
+    }
+    state.renderer!.draw(ms, false);
+    if (!localCanvas) localCanvas = document.createElement('canvas');
+    localCanvas.width = fw; localCanvas.height = fh;
+    const c = localCanvas.getContext('2d', { willReadFrequently: true })!;
+    c.drawImage(canvas, 0, 0, fw, fh);
+    return new Uint8Array(c.getImageData(0, 0, fw, fh).data.buffer.slice(0));
+  };
+
+  try {
+    const result = await exportMp4({
+      width: w,
+      height: h,
+      fps,
+      durationMs: scene.totalTime,
+      includeAudio,
+      renderFrame,
+      prepareAudio: async () => {
+        const decoded = await decodeAudioTracksForExport(scene.layers.filter(l => l.tag === 'audio'), currentAudioSourceInfo);
+        if (!decoded.length) return null;
+        return mixPcmTracks(decoded, scene.totalTime, 48000);
+      },
+      onProgress: (frac, label) => {
+        bar.value = Math.round(frac * 100);
+        text.textContent = label;
+      },
+      cancelSignal,
+    });
+    const blob = result.blob;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${sanitizeName(scene.title)}.mp4`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+    ($('mp4Dialog') as HTMLDialogElement).close();
+    const mb = (blob.size / (1024 * 1024)).toFixed(1);
+    toast(`Exported MP4 (${mb} MB, ${result.frames} frames${result.audioCodec === 'none' ? ', no audio' : ''})`);
+  } catch (err) {
+    if (err instanceof ExportCancelledError) {
+      toast('MP4 export cancelled');
+      ($('mp4Dialog') as HTMLDialogElement).close();
+    } else {
+      text.textContent = 'Export failed: ' + String((err as Error)?.message || err);
+      ($('mp4Options') as HTMLElement).hidden = false;
+      ($('mp4ProgressBox') as HTMLElement).hidden = true;
+      toast('MP4 export failed: ' + String((err as Error)?.message || err), true);
+    }
+  } finally {
+    mp4Exporting = false;
+    mp4CancelSignal = null;
+    exportBtn.disabled = !state.scene;
+    exportMp4Btn.disabled = !state.scene;
+    state.time = savedTime;
+    render();
+  }
+}
+
 async function exportProject() {
   if (!state.scene || !state.entries) return;
   try {
@@ -775,6 +916,13 @@ function wireEvents() {
   });
   $('demoBtn').addEventListener('click', () => { history.replaceState(null, '', location.pathname); loadDemo(); });
   exportBtn.addEventListener('click', exportProject);
+  exportMp4Btn.addEventListener('click', openMp4Dialog);
+  $('mp4StartBtn').addEventListener('click', () => { void runMp4Export(); });
+  $('mp4CloseBtn').addEventListener('click', () => { if (!mp4Exporting) ($('mp4Dialog') as HTMLDialogElement).close(); });
+  $('mp4CancelBtn').addEventListener('click', () => { if (mp4CancelSignal) mp4CancelSignal.cancelled = true; });
+  ($('mp4Dialog') as HTMLDialogElement).addEventListener('cancel', (e) => {
+    if (mp4Exporting) { e.preventDefault(); if (mp4CancelSignal) mp4CancelSignal.cancelled = true; }
+  });
   mediaList.addEventListener('change', (e) => {
     const t = e.target as HTMLInputElement;
     if (t.matches('input[data-replace]') && t.files?.[0]) {

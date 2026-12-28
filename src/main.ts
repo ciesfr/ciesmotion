@@ -7,6 +7,7 @@ import { prefetchSceneEffects, prefetchEffectImages, sceneUnsupportedEffects } f
 import { parseModelFile, type ModelMesh, type OpenEntry } from './models';
 import { initEasing } from './easing';
 import { AudioEngine } from './audio';
+import { OmEngine } from './omengine';
 
 interface MediaEntry {
   uri: string;
@@ -54,7 +55,7 @@ interface State {
   media: Map<string, MediaEntry>;
   list: MediaEntry[];
   renderer: { resize(w: number, h: number, dpr?: number): void; draw(t: number, playing: boolean): void; dispose?(): void } | null;
-  rendererKind: 'Skia/WASM' | 'Canvas 2D';
+  rendererKind: 'Skia/WASM' | 'WebGL GPU' | 'Canvas 2D';
   time: number;
   playing: boolean;
   loop: boolean;
@@ -86,6 +87,7 @@ function showOverlay(title: string, sub = '') {
 function hideOverlay() { overlay.hidden = true; }
 
 function cleanUpMedia() {
+  OmEngine.cancelPending();
   state.audio?.dispose();
   state.audio = null;
   for (const m of state.list) {
@@ -311,33 +313,49 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   }
   const lookup = { get: (uri: string) => media.get(uri)?.res, getModel: (uri: string) => modelMap.get(uri) };
   if (stale()) return false;
-  const ckEnv = await initCanvasKit();
-  if (stale()) return false;
+  const useOm = /<scene\b[^>]*\b(?:amver|amplatform)=/i.test(xmlText);
   const oldRenderer = state.renderer;
-  let nextRenderer: CkRenderer | Renderer;
-  let nextKind = 'Skia/WASM';
-  if (ckEnv) {
+  let nextRenderer: CkRenderer | OmEngine | Renderer | null = null;
+  let nextKind: State['rendererKind'] = 'Skia/WASM';
+  if (useOm) {
+    if (!stale()) showOverlay('Starting WebGL renderer…');
     try {
-      for (const [name, data] of entries) {
-        if (/\.(ttf|otf)$/i.test(name)) {
-          const copy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
-          registerImportedFont(name, copy);
-        }
-      }
-      await Promise.all([prefetchSceneFonts(scene), prefetchEffectImages(ckEnv.ck)]);
-      if (stale()) return false;
-      nextRenderer = new CkRenderer(canvas, scene, lookup, ckEnv);
-      nextKind = 'Skia/WASM';
+      nextRenderer = await OmEngine.create(canvas, canvasBox, xmlText, entries, xmlName);
+      nextKind = 'WebGL GPU';
     } catch (err) {
-      console.warn('CanvasKit renderer failed, using Canvas 2D', err);
+      canvas.style.display = '';
+      if (!stale()) console.warn('WebGL engine unavailable, using CanvasKit', err);
+      nextRenderer = null;
+    }
+  }
+  if (stale()) return false;
+  if (!nextRenderer) {
+    const ckEnv = await initCanvasKit();
+    if (stale()) return false;
+    nextKind = 'Skia/WASM';
+    if (ckEnv) {
+      try {
+        for (const [name, data] of entries) {
+          if (/\.(ttf|otf)$/i.test(name)) {
+            const copy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+            registerImportedFont(name, copy);
+          }
+        }
+        await Promise.all([prefetchSceneFonts(scene), prefetchEffectImages(ckEnv.ck)]);
+        if (stale()) return false;
+        nextRenderer = new CkRenderer(canvas, scene, lookup, ckEnv);
+        nextKind = 'Skia/WASM';
+      } catch (err) {
+        console.warn('CanvasKit renderer failed, using Canvas 2D', err);
+        nextRenderer = new Renderer(canvas, scene, lookup);
+        nextKind = 'Canvas 2D';
+      }
+    } else {
       nextRenderer = new Renderer(canvas, scene, lookup);
       nextKind = 'Canvas 2D';
     }
-  } else {
-    nextRenderer = new Renderer(canvas, scene, lookup);
-    nextKind = 'Canvas 2D';
   }
-  if (stale()) { try { nextRenderer.dispose?.(); } catch { } return false; }
+  if (stale() || !nextRenderer) { try { nextRenderer?.dispose?.(); } catch { } return false; }
   const nextAudio = new AudioEngine(scene.layers, (src) => {
     const decl = scene.media.find((d) => d.uri === src);
     const entry = findEntry(entries, src, decl);
@@ -348,6 +366,7 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   });
   if (stale()) { try { nextRenderer.dispose?.(); } catch { } nextAudio.dispose(); return false; }
   const oldAudio = state.audio;
+  if (nextRenderer instanceof OmEngine) nextRenderer.mount();
   state.renderer = nextRenderer;
   state.rendererKind = nextKind;
   state.audio = nextAudio;
@@ -497,7 +516,7 @@ function play() {
   if (state.time >= state.scene.totalTime) state.time = 0;
   state.playing = true;
   playBtn.textContent = '❚❚';
-  state.audio?.sync(state.time, true, true);
+  state.audio?.sync(state.time, true);
   state.lastTs = performance.now();
   state.raf = requestAnimationFrame(tick);
 }
@@ -524,6 +543,9 @@ async function replaceMedia(idx: number, file: File) {
     me.replacedName = file.name;
     me.replacedType = type;
     me.thumb = makeThumb(img.image, img.width, img.height);
+    if (state.renderer instanceof OmEngine) {
+      try { await state.renderer.setMediaBytes(me.uri, me.replacedBytes, me.replacedType); } catch (err) { console.warn('Live media swap failed', err); }
+    }
     renderMediaList();
     renderInfo();
     render();
@@ -543,6 +565,11 @@ function resetMedia(idx: number) {
   me.replacedBytes = undefined;
   me.replacedName = undefined;
   me.replacedType = undefined;
+  if (state.renderer instanceof OmEngine && me.originalBytes) {
+    const bytes = me.originalBytes;
+    const type = me.decl?.type || guessType(me.filename);
+    void state.renderer.setMediaBytes(me.uri, bytes, type).then(() => render()).catch(() => {});
+  }
   renderMediaList();
   renderInfo();
   render();

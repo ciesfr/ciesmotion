@@ -5,6 +5,7 @@ const PORT = Number(process.env.PORT || 8000);
 const PUBLIC = join(import.meta.dir, 'public');
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36 AMTemplateStudio/1.0';
 const MAX_BYTES = 256 * 1024 * 1024;
+const gzipCache = new Map<string, Uint8Array>();
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -183,12 +184,31 @@ const server = Bun.serve({
       return new Response('Not found', { status: 404 });
     }
     const ext = extname(file);
-    return new Response(Bun.file(file), {
-      headers: {
-        'content-type': MIME[ext] || 'application/octet-stream',
-        'cache-control': ext === '.html' || ext === '.js' ? 'no-cache' : 'public, max-age=60',
-      },
-    });
+    const headers: Record<string, string> = {
+      'content-type': MIME[ext] || 'application/octet-stream',
+      'cache-control': ext === '.html' || ext === '.js' ? 'no-cache' : 'public, max-age=60',
+    };
+    const acceptsGzip = (req.headers.get('accept-encoding') || '').includes('gzip');
+    const compressible = ext === '.html' || ext === '.js' || ext === '.css' || ext === '.json' || ext === '.wasm';
+    if (acceptsGzip && compressible) {
+      const size = statSync(file).size;
+      if (size > 4096) {
+        const key = file + ':' + size;
+        let gz = gzipCache.get(key) as Uint8Array | undefined;
+        if (!gz) {
+          gz = new Uint8Array(Bun.gzipSync(new Uint8Array(await Bun.file(file).arrayBuffer())));
+          gzipCache.set(key, gz);
+          if (gzipCache.size > 16) {
+            const oldest = gzipCache.keys().next().value;
+            if (oldest) gzipCache.delete(oldest);
+          }
+        }
+        headers['content-encoding'] = 'gzip';
+        headers['vary'] = 'accept-encoding';
+        return new Response(gz, { headers });
+      }
+    }
+    return new Response(Bun.file(file), { headers });
   },
 });
 

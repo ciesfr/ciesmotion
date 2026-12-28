@@ -117,6 +117,8 @@ export class AudioEngine {
   }
 
   sync(timeMs: number, playing: boolean, forceSeek = false): void {
+    // Seek only on explicit seeks, scene-time jumps, or entering a clip. During steady playback
+    // let the audio clock run freely; seeking to chase scene time causes stall loops.
     const jumped = this.lastTimeMs !== null && Math.abs(timeMs - this.lastTimeMs) > 300;
     this.lastTimeMs = timeMs;
     for (const t of this.tracks) {
@@ -125,15 +127,14 @@ export class AudioEngine {
       if (Math.abs(t.el.playbackRate - frame.playbackRate) > 0.01) t.el.playbackRate = frame.playbackRate;
       if (frame.active) {
         const targetSec = frame.sourceMs / 1000;
-        const entering = !t.intent;
-        t.intent = true;
-        if (forceSeek) t.blocked = false;
-        if (forceSeek || jumped || entering) {
-          if (!t.pending) { try { t.el.currentTime = targetSec; } catch { } }
-        }
-        if (!t.pending && !t.el.paused && t.el.readyState >= 2) {
-          const diff = t.el.currentTime - targetSec;
-          if (diff < -0.3 || diff > 0.8) { try { t.el.currentTime = targetSec; } catch { } }
+        if (forceSeek || jumped) {
+          t.blocked = false;
+          if (!t.pending) { try { t.el.currentTime = targetSec; } catch {} }
+          t.intent = true;
+        } else if (!t.intent) {
+          t.intent = true;
+          t.blocked = false;
+          try { t.el.currentTime = targetSec; } catch {}
         }
         if (t.el.paused) this.tryPlay(t);
       } else {
@@ -142,7 +143,7 @@ export class AudioEngine {
         if (!t.el.paused) t.el.pause();
         if (forceSeek && Number.isFinite(t.el.duration) && t.el.duration > 0) {
           const targetSec = Math.min(t.el.duration, frame.sourceMs / 1000);
-          try { t.el.currentTime = targetSec; } catch { }
+          try { t.el.currentTime = targetSec; } catch {}
         }
       }
     }

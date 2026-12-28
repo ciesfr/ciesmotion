@@ -1,3 +1,15 @@
+ciesmotion
+Copyright 2026
+
+This project combines Open Motion (GPL-3.0) and AbsentMotion (Apache-2.0) components. As a combined work including GPL-3.0 code, it is distributed under the GNU General Public License v3.0 (see LICENSE). Open-Motion's bundled third-party notices are in THIRD_PARTY_NOTICES.txt. AbsentMotion-derived components remain under the Apache License 2.0 (full text in LICENSES/Apache-2.0.txt).
+
+Open Motion
+https://github.com/Hada45/Open-Motion
+Copyright (C) Hada45 and Open Motion contributors
+Licensed under the GNU General Public License v3.0.
+
+-----
+
 AbsentMotion
 Copyright 2026 The AbsentMotion authors
 

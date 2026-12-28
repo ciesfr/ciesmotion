@@ -106,7 +106,7 @@ kbd {
 .link-form input::placeholder { color: var(--text-3); }
 .link-form input:hover { border-color: var(--line-strong); }
 .top-actions { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; flex-shrink: 0; }
-.wide-only { margin-left: 0; }
+.wide-only { margin-left: 5px; }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center;

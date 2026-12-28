@@ -109,6 +109,13 @@
         try { if (l.video) l.video.pause(); if (l.audio) l.audio.pause(); } catch (e) {}
       }
       const scene = window.XMLBridge.parse(xmlText, xmlName || 'project.xml');
+      const ignoredRaw = /com\.alightcreative\.effects\.(?:motionblur4|shake2|swing2|tile)["']/;
+      const isIgnoredFx = (id) => /(?:motionblur4|shake2|swing2|tile)$/.test(String(id || ''));
+      for (const l of scene.layers || []) {
+        if (l.amImport && Array.isArray(l.amImport.effects)) {
+          l.amImport.effects = l.amImport.effects.filter(x => !ignoredRaw.test(String(x)));
+        }
+      }
       __tick('parse');
       if (!scene.layers || !scene.layers.length) throw new Error('Project XML produced no layers');
 
@@ -206,7 +213,13 @@
         l._amPlayErrorShown = true;
         if (fontById.has(l.id)) l.fontFamily = fontById.get(l.id);
         if (l.type === 'audio') l.volume = 0;
+        if (Array.isArray(l.effectStack)) {
+          for (const e of l.effectStack) {
+            if (isIgnoredFx(e.specId) || isIgnoredFx(e.amEffect && e.amEffect.id)) e.enabled = false;
+          }
+        }
       }
+      try { window.renderer.clearNativeExportTarget(); } catch (e) {}
 
       const toWarm = window.model.layers.filter(l => l.type === 'image' || l.type === 'video');
       const failures = [];
@@ -235,7 +248,7 @@
       return lastInfo;
     },
 
-    renderAt(tSec, playing, forceSeek) {
+    _render(tSec, playing, forceSeek) {
       window.model.time = tSec;
       if (window.clock) window.clock.time = tSec;
       window.model.playing = !!playing;
@@ -248,6 +261,12 @@
       muteOmAudio();
       window.renderer.render();
       return true;
+    },
+
+    renderAt(tSec, playing, forceSeek) {
+      const r = window.renderer;
+      if (r && r._nativeExportTarget) r.clearNativeExportTarget();
+      return this._render(tSec, playing, forceSeek);
     },
 
     async setMediaBytes(uri, bytes, type) {
@@ -301,27 +320,28 @@
       } else if (d.op === 'setMediaBytes') {
         const n = await window.OMBridge.setMediaBytes(String(d.uri || ''), new Uint8Array(d.bytes || []), d.type);
         reply(true, { count: n });
-      } else if (d.op === 'captureRaw') {
-        window.OMBridge.renderAt(Number(d.tSec) || 0, false, true);
-        const glCanvas = window.renderer.canvas;
+      } else if (d.op === 'captureRaw' || d.op === 'capture') {
+        const tSec = Number(d.tSec) || 0;
         const w = Math.max(1, Math.round(Number(d.w) || 540)), h = Math.max(1, Math.round(Number(d.h) || 540));
+        const r = window.renderer;
+        const cur = r && r._nativeExportTarget;
+        const target = cur && cur.width === w && cur.height === h
+          ? { ok: true }
+          : (r && r.setNativeExportTarget ? r.setNativeExportTarget(w, h) : { ok: false });
+        if (!target.ok && r && r._nativeExportTarget) r.clearNativeExportTarget();
+        window.OMBridge._render(tSec, false, true);
+        const glCanvas = r.canvas;
         omRpcCanvas.width = w; omRpcCanvas.height = h;
         omRpcCtx.setTransform(1, 0, 0, 1, 0, 0);
         omRpcCtx.globalAlpha = 1; omRpcCtx.globalCompositeOperation = 'source-over';
+        omRpcCtx.clearRect(0, 0, w, h);
         omRpcCtx.drawImage(glCanvas, 0, 0, w, h);
-        const data = omRpcCtx.getImageData(0, 0, w, h).data;
-        reply(true, { pixels: data.buffer, w, h }, undefined, [data.buffer]);
-      } else if (d.op === 'capture') {
-        window.OMBridge.renderAt(Number(d.tSec) || 0, false, true);
-        const glCanvas = window.renderer.canvas;
-        const w = Math.max(1, Math.round(Number(d.w) || 540)), h = Math.max(1, Math.round(Number(d.h) || 540));
-        omRpcCanvas.width = w; omRpcCanvas.height = h;
-        const c = omRpcCanvas.getContext('2d');
-        c.setTransform(1, 0, 0, 1, 0, 0);
-        c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
-        c.clearRect(0, 0, w, h);
-        c.drawImage(glCanvas, 0, 0, w, h);
-        reply(true, { png: omRpcCanvas.toDataURL('image/png') });
+        if (d.op === 'captureRaw') {
+          const data = omRpcCtx.getImageData(0, 0, w, h).data;
+          reply(true, { pixels: data.buffer, w, h }, undefined, [data.buffer]);
+        } else {
+          reply(true, { png: omRpcCanvas.toDataURL('image/png') });
+        }
       } else {
         reply(false, undefined, 'Unknown OM RPC op');
       }

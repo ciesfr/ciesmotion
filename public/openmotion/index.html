@@ -73,12 +73,7 @@
 window.__OMS_TEST__ = true;
 window.alert = function () {};
 try {
-  var pc = document.createElement('canvas');
-  var pg = pc.getContext('webgl2') || pc.getContext('webgl');
-  var pe = pg && pg.getExtension('WEBGL_debug_renderer_info');
-  var pn = pe ? String(pg.getParameter(pe.UNMASKED_RENDERER_WEBGL)) : '';
-  if (/swiftshader|llvmpipe|software|subzero/i.test(pn)) localStorage.setItem('oms_preview_quality', '0.5');
-  if (pg && pg.getExtension('WEBGL_lose_context')) pg.getExtension('WEBGL_lose_context').loseContext();
+  localStorage.setItem('oms_preview_quality', '1');
 } catch (e) {}
 if (navigator.serviceWorker) { navigator.serviceWorker.register = function () { return Promise.reject(new Error('service worker disabled in render engine')); }; }
 </script>
@@ -38690,7 +38685,7 @@ const AMEffectGPU={
   withPrecompSpace(s,l,fn){
     const e=s.engine;
         const gw=Math.max(2,+l.w||model.project.width),gh=Math.max(2,+l.h||model.project.height);
-        const qCur=s.h/(e.scene?.height||model.project.height),maxTex=s._maxTex4096||(s._maxTex4096=Math.min(4096,s.gl.getParameter(s.gl.MAX_TEXTURE_SIZE)||2048));
+        const wm=s.r.worldMatrix(l,model.time,new Set(),s.r.layerUses3D(l)),wsx=Math.hypot(wm[0],wm[1],wm[2]),wsy=Math.hypot(wm[4],wm[5],wm[6]),qBase=s.h/(e.scene?.height||model.project.height),qCur=Math.min(4,qBase*Math.max(1,wsx,wsy)*((s.r.exporting||s.r._nativeExportTarget)?2:1)),maxTex=s._maxTex4096||(s._maxTex4096=Math.min(4096,s.gl.getParameter(s.gl.MAX_TEXTURE_SIZE)||2048));
         const gScale=Math.min(qCur,maxTex/Math.max(gw,gh,1));
         const pw=Math.max(2,Math.round(gw*gScale)),ph=Math.max(2,Math.round(gh*gScale));
         const saved={w:s.w,h:s.h,ww:e.workWidth,wh:e.workHeight,scene:e.scene,frame:s.r._omsAMSceneFrame};

@@ -36,6 +36,10 @@ try {
   <shape id="1" startTime="0" endTime="4000" fillType="media" fillImage="amproj:img.png" mediaFillMode="fill" s=".rect">
     <transform><location value="540,540"/></transform><property name="size" type="vec2" value="500,500"/>
     <effect id="com.alightcreative.effects.exposure"><property name="exposure" value="0"/></effect>
+    <effect id="com.alightcreative.effects.motionblur4"><property name="tune" value="1"/><property name="usePos" value="true"/><property name="useScale" value="true"/><property name="useAngle" value="true"/></effect>
+    <effect id="com.alightcreative.effects.shake2"><property name="mag" value="12"/><property name="freq" value="1.5"/><property name="angle" value="120"/></effect>
+    <effect id="com.alightcreative.effects.swing2"><property name="freq" value="2.5"/><property name="a1" value="1"/><property name="a2" value="-1"/><property name="type" value="0"/></effect>
+    <effect id="com.alightcreative.effects.tile"><property name="scale" value="1.045"/><property name="mirror" value="true"/><property name="angle" value="0"/></effect>
   </shape>
   <audio id="a1" startTime="0" endTime="4000" src="amproj:tone.wav" />
 </scene>`;

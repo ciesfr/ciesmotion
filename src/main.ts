@@ -1063,13 +1063,13 @@ window.addEventListener('message', (ev) => {
         pause();
         const ms = Number(d.ms) || 0;
         state.time = ms;
-        render();
         const w = Number(d.w) || 540, h = Number(d.h) || 540;
         if (state.renderer instanceof OmEngine) {
           const png = await state.renderer.capturePng(ms, w, h);
           reply({ ok: true, png, kind: state.rendererKind });
           return;
         }
+        render();
         const src = document.getElementById('canvas') as HTMLCanvasElement;
         if (!compareCaptureCanvas) compareCaptureCanvas = document.createElement('canvas');
         compareCaptureCanvas.width = w; compareCaptureCanvas.height = h;

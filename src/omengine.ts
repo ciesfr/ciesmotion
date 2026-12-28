@@ -73,7 +73,7 @@ function loadBridgeWindow(): Promise<OmIframeWindow> {
   if (iframePromise) return iframePromise;
   iframePromise = new Promise<OmIframeWindow>((resolve, reject) => {
     const iframe = document.createElement('iframe');
-    iframe.src = '/openmotion/index.html';
+    iframe.src = '/openmotion/index.html?v=20261228a';
     iframe.title = 'Open Motion WebGL engine';
     iframe.setAttribute('aria-hidden', 'true');
     iframe.style.cssText = 'position:fixed;left:-24px;top:0;width:2px;height:2px;opacity:0;pointer-events:none;border:0';

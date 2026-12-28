@@ -88,11 +88,23 @@ interface State {
   audio: AudioEngine | null;
 }
 
+function defaultPreviewQuality(): number {
+  try {
+    const mem = Number((navigator as Navigator & { deviceMemory?: number }).deviceMemory || 0);
+    if (mem > 0 && mem <= 2) return 0.25;
+    if ((typeof matchMedia === 'function' && matchMedia('(pointer:coarse)').matches) || (mem > 0 && mem <= 4)) return 0.5;
+  } catch { }
+  return 1;
+}
+
 function storedPreviewQuality(): number {
   try {
-    const v = Number(localStorage.getItem('oms_preview_quality'));
-    return v === 0.5 || v === 0.25 ? v : 1;
-  } catch { return 1; }
+    const raw = localStorage.getItem('oms_preview_quality');
+    if (raw === '0.5') return 0.5;
+    if (raw === '0.25') return 0.25;
+    if (raw === '1') return 1;
+    return defaultPreviewQuality();
+  } catch { return defaultPreviewQuality(); }
 }
 
 const state: State = {
@@ -240,6 +252,33 @@ function waitForVideo(video: HTMLVideoElement, name: string): Promise<void> {
   });
 }
 
+async function hydrateFallbackMedia(media: Map<string, MediaEntry>) {
+  await Promise.all([...media.values()].map(async (me) => {
+    if (!me.originalBytes) return;
+    try {
+      const type = me.decl?.type || guessType(me.filename);
+      if (me.kind === 'image' && !me.res.image) {
+        const img = await decodeImage(me.originalBytes, type);
+        state.objectUrls.push(img.url);
+        me.originalUrl = img.url;
+        const res: MediaResource = { uri: me.uri, kind: 'image', filename: me.filename, image: img.image, width: img.width, height: img.height, missing: false };
+        me.originalRes = res; me.res = res;
+        if (!me.thumb) { me.thumb = makeThumb(img.image, img.width, img.height); me.originalThumb = me.thumb; }
+      } else if (me.kind === 'video' && !me.res.video) {
+        const url = URL.createObjectURL(new Blob([me.originalBytes as BlobPart], { type }));
+        state.objectUrls.push(url);
+        const res = makeVideoResource(me.uri, me.filename, url);
+        me.originalRes = res; me.res = res;
+        if (res.video) {
+          try { await waitForVideo(res.video, me.filename); } catch { }
+          if (res.video.videoWidth) { res.width = res.video.videoWidth; res.height = res.video.videoHeight; }
+          if (!me.thumb) { me.thumb = makeVideoThumb(res.video, res.width, res.height); me.originalThumb = me.thumb; }
+        }
+      }
+    } catch (err) { console.warn('media fallback decode failed', me.uri, err); }
+  }));
+}
+
 function makeVideoResource(uri: string, filename: string, url: string): MediaResource {
   const v = document.createElement('video');
   v.muted = true;
@@ -266,7 +305,7 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   cleanUpMedia();
   pause();
   const scene = parseScene(xmlText);
-  const effectsReady = prefetchSceneEffects(scene);
+  const useOm = /<scene\b[^>]*\b(?:amver|amplatform)=/i.test(xmlText);
   const uris = new Map<string, { decl?: MediaDecl; hint?: string; layerCount: number }>();
   for (const d of scene.media) uris.set(d.uri, { decl: d, layerCount: 0 });
   const allLayers = flattenLayers(scene);
@@ -313,25 +352,49 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
       try {
         if (kind === 'image') {
           const type = decl?.type || guessType(filename);
-          const img = await decodeImage(bytes, type);
-          me.originalUrl = img.url;
-          state.objectUrls.push(img.url);
-          const res: MediaResource = { uri, kind: 'image', filename, image: img.image, width: img.width, height: img.height, missing: false };
-          me.originalRes = res; me.res = res;
-          me.thumb = makeThumb(img.image, img.width, img.height);
-          me.originalThumb = me.thumb;
-        } else if (kind === 'video') {
-          const type = decl?.type || guessType(filename);
-          const blob = new Blob([bytes as BlobPart], { type });
-          const url = URL.createObjectURL(blob);
-          state.objectUrls.push(url);
-          const res = makeVideoResource(uri, filename, url);
-          me.originalRes = res; me.res = res;
-          if (res.video) {
-            try { await waitForVideo(res.video, filename); } catch { }
-            if (res.video.videoWidth) { res.width = res.video.videoWidth; res.height = res.video.videoHeight; }
-            me.thumb = makeVideoThumb(res.video, res.width, res.height);
+          if (useOm) {
+            let thumb = '', w = decl?.width || 0, h = decl?.height || 0;
+            try {
+              const bmp = await createImageBitmap(new Blob([bytes as BlobPart], { type }), { resizeWidth: 160, resizeQuality: 'low' });
+              w = bmp.width; h = bmp.height;
+              thumb = makeThumb(bmp, w, h);
+              bmp.close?.();
+            } catch {
+              const img = await decodeImage(bytes, type);
+              state.objectUrls.push(img.url);
+              me.originalUrl = img.url;
+              w = img.width; h = img.height;
+              thumb = makeThumb(img.image, w, h);
+            }
+            const res: MediaResource = { uri, kind: 'image', filename, width: w, height: h, missing: false };
+            me.originalRes = res; me.res = res;
+            me.thumb = thumb; me.originalThumb = thumb;
+          } else {
+            const img = await decodeImage(bytes, type);
+            me.originalUrl = img.url;
+            state.objectUrls.push(img.url);
+            const res: MediaResource = { uri, kind: 'image', filename, image: img.image, width: img.width, height: img.height, missing: false };
+            me.originalRes = res; me.res = res;
+            me.thumb = makeThumb(img.image, img.width, img.height);
             me.originalThumb = me.thumb;
+          }
+        } else if (kind === 'video') {
+          if (useOm) {
+            const res: MediaResource = { uri, kind: 'video', filename, width: decl?.width || 0, height: decl?.height || 0, missing: false };
+            me.originalRes = res; me.res = res;
+          } else {
+            const type = decl?.type || guessType(filename);
+            const blob = new Blob([bytes as BlobPart], { type });
+            const url = URL.createObjectURL(blob);
+            state.objectUrls.push(url);
+            const res = makeVideoResource(uri, filename, url);
+            me.originalRes = res; me.res = res;
+            if (res.video) {
+              try { await waitForVideo(res.video, filename); } catch { }
+              if (res.video.videoWidth) { res.width = res.video.videoWidth; res.height = res.video.videoHeight; }
+              me.thumb = makeVideoThumb(res.video, res.width, res.height);
+              me.originalThumb = me.thumb;
+            }
           }
         }
       } catch (err) {
@@ -352,7 +415,6 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   state.list = [...media.values()].filter((m) => m.kind === 'image' || m.kind === 'video');
   state.texts = texts;
   state.time = 0;
-  await effectsReady;
   if (stale()) return false;
   const modelMap = new Map<string, ModelMesh>();
   const modelLayers = allLayers.filter((l) => l.tag === 'model' && l.modelSrc);
@@ -396,7 +458,6 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   }
   const lookup = { get: (uri: string) => media.get(uri)?.res, getModel: (uri: string) => modelMap.get(uri) };
   if (stale()) return false;
-  const useOm = /<scene\b[^>]*\b(?:amver|amplatform)=/i.test(xmlText);
   const oldRenderer = state.renderer;
   let nextRenderer: CkRenderer | OmEngine | Renderer | null = null;
   let nextKind: State['rendererKind'] = 'Skia/WASM';
@@ -415,6 +476,8 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
   }
   if (stale()) return false;
   if (!nextRenderer) {
+    const effectsReady = prefetchSceneEffects(scene);
+    await hydrateFallbackMedia(media);
     const ckEnv = await initCanvasKit();
     if (stale()) return false;
     nextKind = 'Skia/WASM';
@@ -426,7 +489,7 @@ async function initProject(xmlText: string, entries: ZipEntries, xmlName: string
             registerImportedFont(name, copy);
           }
         }
-        await Promise.all([prefetchSceneFonts(scene), prefetchEffectImages(ckEnv.ck)]);
+        await Promise.all([effectsReady, prefetchSceneFonts(scene), prefetchEffectImages(ckEnv.ck)]);
         if (stale()) return false;
         nextRenderer = new CkRenderer(canvas, scene, lookup, ckEnv);
         nextKind = 'Skia/WASM';
@@ -493,7 +556,7 @@ function renderMediaList() {
 
   const card = (m: MediaEntry, idx: number) => {
     const isImage = m.kind === 'image';
-    const missing = !m.res.image && !m.res.video;
+    const missing = m.res.missing;
     const badge = m.replaced ? '<span class="badge ok">replaced</span>' : missing ? '<span class="badge miss">missing</span>' : '';
     const kindBadge = isImage ? '' : '<span class="badge vid">video</span>';
     const thumb = m.thumb ? `<img src="${m.thumb}" alt="" />` : `<span class="noimg">${isImage ? 'IMG' : 'VID'}</span>`;
@@ -597,7 +660,7 @@ function resetText(idx: number) {
 function renderInfo() {
   const s = state.scene;
   if (!s) return;
-  const unsupported = sceneUnsupportedEffects(s);
+  const unsupported = state.rendererKind === 'WebGL GPU' ? [] : sceneUnsupportedEffects(s);
   const dur = (s.totalTime / 1000).toFixed(2);
   const replaced = state.list.filter((m) => m.replaced).length;
   const textEdited = editedTextCount();
@@ -1307,7 +1370,6 @@ function stepFrame(dir: number) {
 async function boot() {
   showOverlay('Loading project…');
   wireEvents();
-  void initCanvasKit();
   try {
     await initEasing('/easing.wasm');
   } catch (err) {

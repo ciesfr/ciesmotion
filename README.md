@@ -109,7 +109,10 @@ The reference does not simulate SkSL blur, distortion, shake, motion blur, or te
 
 - Alight projects render on WebGL instead of CPU Skia raster. Layer and group outputs are cached by `AMEffectGPU` between frames.
 - `server.ts` gzip-compresses static HTML, JS, CSS, JSON, and WASM files larger than 4 KB. The Open Motion engine HTML drops from 10.4 MB uncompressed to about 4 MB over the network, and shaders compile once per page session.
-- Preview quality defaults to Full (100%) and can be switched between Full, Half (50%), and Quarter (25%) in the Project panel. The choice is stored locally and only affects the live preview. MP4 export and comparison captures force full quality.
+- Preview quality can be switched between Full (100%), Half (50%), and Quarter (25%) in the Project panel. Low-memory or touch phones start at Half (Quarter on 2 GB devices), desktop starts at Full. The choice is stored locally and only affects the live preview. Preview canvas and raster resolution scale with the setting. MP4 export and comparison captures force full quality.
+- CanvasKit (7.3 MB WASM) and AbsentMotion effect definitions load lazily only when a non-Alight XML project or the CanvasKit fallback needs them. WebGL projects skip them at startup.
+- On WebGL projects the main page keeps lightweight media thumbnails and defers full image and video decoding to the WebGL iframe or to the CanvasKit fallback. Full-resolution media is decoded on demand only if WebGL fails.
+- The versioned OpenMotion engine document is cached immutably, so repeat visits skip the 4 MB gzipped download.
 - On the CanvasKit path, a one-time SkSL speed benchmark lowers per-pass offscreen resolution on slow WebAssembly interpreters. Tile grids cull offscreen cells and motion blur uses fewer samples there.
 - Every project load checks a monotonic `loadVersion` counter, and `OmEngine.cancelPending()` invalidates queued WebGL loads. A slow project load cannot mount over a newer project you opened after it.
 

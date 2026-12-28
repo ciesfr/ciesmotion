@@ -58,12 +58,15 @@ try {
     qualities[q] = await page.evaluate(() => {
       const iframe = Array.from(document.querySelectorAll('iframe')).find(f => f.src.includes('/openmotion/'));
       const w = iframe.contentWindow;
-      return { pref: w.omsPreviewQualityPreference?.(), scale: w.omsPreviewQualityScale?.(), stored: localStorage.getItem('oms_preview_quality') };
+      return { pref: w.omsPreviewQualityPreference?.(), scale: w.omsPreviewQualityScale?.(), stored: localStorage.getItem('oms_preview_quality'), canvas: w.renderer.canvas.width };
     });
   }
   assert.equal(qualities['0.5'].scale, 0.5, `expected half preview quality, got ${JSON.stringify(qualities)}`);
   assert.equal(qualities['0.25'].scale, 0.25, `expected quarter preview quality, got ${JSON.stringify(qualities)}`);
   assert.equal(qualities['1'].scale, 1, `expected full preview quality, got ${JSON.stringify(qualities)}`);
+  assert.equal(qualities['0.5']?.canvas, 540, `expected half preview canvas 540, got ${JSON.stringify(qualities)}`);
+  assert.equal(qualities['0.25']?.canvas, 270, `expected quarter preview canvas 270, got ${JSON.stringify(qualities)}`);
+  assert.equal(qualities['1']?.canvas, 1080, `expected full preview canvas 1080, got ${JSON.stringify(qualities)}`);
 
   const cap = await page.evaluate(() => new Promise((resolve, reject) => {
     const iframe = Array.from(document.querySelectorAll('iframe')).find(f => f.src.includes('/openmotion/'));

@@ -323,9 +323,13 @@ const server = Bun.serve({
       return new Response('Not found', { status: 404 });
     }
     const ext = extname(file);
+    const versioned = u.searchParams.has('v');
+    const cacheControl = versioned && (ext === '.html' || ext === '.js' || ext === '.css')
+      ? 'public, max-age=31536000, immutable'
+      : ext === '.html' || ext === '.js' ? 'no-cache' : 'public, max-age=60';
     const headers: Record<string, string> = {
       'content-type': MIME[ext] || 'application/octet-stream',
-      'cache-control': ext === '.html' || ext === '.js' ? 'no-cache' : 'public, max-age=60',
+      'cache-control': cacheControl,
     };
     const acceptsGzip = (req.headers.get('accept-encoding') || '').includes('gzip');
     const compressible = ext === '.html' || ext === '.js' || ext === '.css' || ext === '.json' || ext === '.wasm';

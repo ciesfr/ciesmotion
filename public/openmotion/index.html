@@ -73,7 +73,11 @@
 window.__OMS_TEST__ = true;
 window.alert = function () {};
 try {
-  if (!localStorage.getItem('oms_preview_quality')) localStorage.setItem('oms_preview_quality', '1');
+  if (!localStorage.getItem('oms_preview_quality')) {
+    var pqMem = Number(navigator.deviceMemory) || 0;
+    var pqTight = pqMem > 0 && pqMem <= 2 ? '0.25' : ((window.matchMedia && matchMedia('(pointer:coarse)').matches) || (pqMem > 0 && pqMem <= 4)) ? '0.5' : '1';
+    localStorage.setItem('oms_preview_quality', pqTight);
+  }
 } catch (e) {}
 if (navigator.serviceWorker) { navigator.serviceWorker.register = function () { return Promise.reject(new Error('service worker disabled in render engine')); }; }
 </script>
@@ -16312,7 +16316,7 @@ class WebGLRenderer{
   previewTargetSize(composition=false){
     const pw=Math.max(1,+model.project?.width||1),ph=Math.max(1,+model.project?.height||1);
     if(this._nativeExportTarget)return{w:this._nativeExportTarget.width,h:this._nativeExportTarget.height};
-    if(this.exporting||this.fastExportRenderer||(!composition&&model.project?.amGPU))return{w:pw,h:ph};
+    if(this.exporting||this.fastExportRenderer)return{w:pw,h:ph};
     const baseQ=omsPreviewQualityScale(),q=window.omsPreviewAdaptive?window.omsPreviewAdaptive.effectiveScale(baseQ):baseQ;
     if(q>=.999)return{w:pw,h:ph};
     if(model.project?.amGPU){

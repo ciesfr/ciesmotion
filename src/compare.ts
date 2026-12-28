@@ -268,7 +268,8 @@ function renderCounts(c: Record<string, number>) {
 function renderTable() {
   const onlyMiss = ($('onlyMissing') as HTMLInputElement).checked;
   const rows = onlyMiss ? lastRows.filter(r => r.status === 'missing' || r.status === 'wrong') : lastRows;
-  $('layerBody').innerHTML = rows.map(r => `<tr class="row-${r.status}"><td>${r.id}</td><td>${escapeHtml(r.tag)}</td><td>${escapeHtml(r.label)}</td><td><span class="chip ${r.status}">${r.status}</span></td><td>${r.ownedPx}</td><td>${(r.refNonBg * 100).toFixed(0)}% → ${(r.siteNonBg * 100).toFixed(0)}%</td><td>${(r.match * 100).toFixed(0)}%</td><td class="mono">${r.box}</td></tr>`).join('');
+  const statusLabels: Record<string, string> = { missing: 'Missing', wrong: 'Wrong', partial: 'Partial', ok: 'Match', 'not-visible': 'Not visible' };
+  $('layerBody').innerHTML = rows.map(r => `<tr class="row-${r.status}"><td>${r.id}</td><td>${escapeHtml(r.tag)}</td><td>${escapeHtml(r.label)}</td><td><span class="chip ${r.status}">${statusLabels[r.status] || escapeHtml(r.status)}</span></td><td>${r.ownedPx}</td><td>${(r.refNonBg * 100).toFixed(0)}% / ${(r.siteNonBg * 100).toFixed(0)}%</td><td>${(r.match * 100).toFixed(0)}%</td><td class="mono">${r.box}</td></tr>`).join('');
 }
 const escapeHtml = (v: unknown) => String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
 
@@ -279,9 +280,9 @@ async function loadPresetZip(buf: ArrayBuffer, label: string) {
   void xmlName;
   await buildReference(xmlText, entries);
   const title = new DOMParser().parseFromString(xmlText, 'application/xml').documentElement.getAttribute('title') || label;
-  statusMsg('Loading preset into live website preview (WebGL shaders compile on first load)...');
+  statusMsg('Loading preset into live website preview. First load compiles WebGL shaders...');
   await loadIntoWebsite(buf);
-  statusMsg(`Loaded "${title}" from ${label}. Left: reference. Middle: live website preview. Right: difference.`);
+  statusMsg(`Loaded "${title}" from ${label}. Reference on the left, live website preview in the middle, difference on the right.`);
   await renderCompare(currentTime);
 }
 
@@ -297,7 +298,7 @@ async function loadXmlText(text: string, name: string) {
   const entries: ZipEntries = new Map([[name, new TextEncoder().encode(text)]]);
   await buildReference(text, entries);
   await callSite({ op: 'loadXml', text, name });
-  statusMsg('Loaded XML. Left: reference. Middle: live website preview.');
+  statusMsg('Loaded XML. Reference on the left, live website preview in the middle.');
   await renderCompare(currentTime);
 }
 
@@ -355,14 +356,14 @@ function wire() {
   });
   $('scanBtn').addEventListener('click', async () => {
     if (!ref) return;
-    statusMsg('Scanning timeline (renders every sample on both renderers)...');
+    statusMsg('Scanning timeline. Rendering samples on both renderers...');
     const times: number[] = [];
     for (let t = 0; t <= ref.totalTime; t += 500) times.push(t);
     for (let t = 883; t <= 1500; t += 25) if (!times.includes(t)) times.push(t);
     times.sort((a, b) => a - b);
     const summary = await runScan(times);
     showScanSummary(summary);
-    statusMsg('Timeline scan complete. Click any row in scan results to inspect that exact frame.');
+    statusMsg('Timeline scan complete. Click a row to inspect that frame.');
   });
 }
 

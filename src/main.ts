@@ -398,13 +398,13 @@ function renderMediaList() {
   mediaCount.textContent = String(images.length + videos.length);
   if (!state.scene) return;
   if (!state.list.length) {
-    mediaHint.textContent = 'This project has no image or video layers.';
+    mediaHint.textContent = 'This project has no replaceable media.';
     mediaList.innerHTML = '';
     return;
   }
   mediaHint.textContent = images.length
-    ? 'Tap Replace on a picture to swap it into the template. Changes appear live in the preview and are embedded when you export.'
-    : 'This project only has video/other media. Image replacement is available on image layers.';
+    ? 'Drop a photo onto a card or click Replace.'
+    : 'Only video or audio assets here. Image slots can be swapped.';
 
   const card = (m: MediaEntry, idx: number) => {
     const isImage = m.kind === 'image';
@@ -434,18 +434,20 @@ function renderInfo() {
   const unsupported = sceneUnsupportedEffects(s);
   const dur = (s.totalTime / 1000).toFixed(2);
   const replaced = state.list.filter((m) => m.replaced).length;
+  const imgCount = state.list.filter((m) => m.kind === 'image').length;
+  const vidCount = state.list.filter((m) => m.kind === 'video').length;
   const rows: [string, string][] = [
     ['Resolution', `${s.width} × ${s.height}`],
     ['Duration', `${dur}s @ ${s.fps} fps`],
     ['Layers', String(flattenLayers(s).filter((l) => !['audio', 'nullobj', 'camera', 'light'].includes(l.tag)).length)],
-    ['Media', `${state.list.filter((m) => m.kind === 'image').length} images · ${state.list.filter((m) => m.kind === 'video').length} videos`],
+    ['Media', `${imgCount} image${imgCount === 1 ? '' : 's'}, ${vidCount} video${vidCount === 1 ? '' : 's'}`],
     ['Source', s.am.startsWith('com.alightcreative') ? 'Alight Motion' : (s.am || 'Unknown')],
     ['Renderer', state.rendererKind],
   ];
   if (replaced) rows.push(['Edited', `${replaced} image${replaced === 1 ? '' : 's'} replaced`]);
   const unsupportedHtml = unsupported.length
-    ? `<div class="chips">${unsupported.map((u) => `<span class="chip warn" title="Not rendered in the web preview">${escapeHtml(u.name)} ×${u.count}</span>`).join('')}</div>
-       <p class="hint">Effects above are kept in the XML and export unchanged; the web preview skips them.</p>`
+    ? `<div class="chips">${unsupported.map((u) => `<span class="chip warn" title="Kept in export, skipped in preview">${escapeHtml(u.name)} ×${u.count}</span>`).join('')}</div>
+       <p class="hint">Effects above stay in the exported XML. The web preview skips them.</p>`
     : `<div class="chips"><span class="chip ok">All effects previewed</span></div>`;
   sceneInfo.innerHTML = `
     <div class="title">${escapeHtml(s.title)}</div>
@@ -453,8 +455,8 @@ function renderInfo() {
     <h3>Effects</h3>
     ${unsupportedHtml}
     <div class="export-row">
-      <button class="btn accent" id="exportBtn2" type="button" ${state.list.some((m) => m.replaced) ? '' : 'disabled'}>Download edited .zip</button>
-      <span class="hint" style="margin:0">${state.list.some((m) => m.replaced) ? 'Your replaced pictures are embedded; the XML is untouched.' : 'Replace at least one picture to enable export.'}</span>
+      <button class="btn accent" id="exportBtn2" type="button" ${state.list.some((m) => m.replaced) ? '' : 'disabled'}>Export edited .zip</button>
+      <span class="hint">${state.list.some((m) => m.replaced) ? 'Replaced photos are embedded in the zip. The XML is unchanged.' : 'Replace a photo to enable export.'}</span>
     </div>`;
   const b = document.getElementById('exportBtn2');
   if (b) b.addEventListener('click', exportProject);
@@ -499,6 +501,7 @@ function render() {
   if (!state.renderer || !state.scene) return;
   state.renderer.draw(state.time, state.playing);
   timeRange.value = String(Math.round(state.time));
+  timeRange.style.setProperty('--progress', `${(state.time / Math.max(1, state.scene.totalTime)) * 100}%`);
   timeLabel.textContent = `${formatTime(state.time)} / ${formatTime(state.scene.totalTime)}`;
 }
 
@@ -520,14 +523,18 @@ function play() {
   if (!state.scene) return;
   if (state.time >= state.scene.totalTime) state.time = 0;
   state.playing = true;
-  playBtn.textContent = '❚❚';
+  playBtn.classList.toggle('playing', true);
+  playBtn.setAttribute('aria-label', 'Pause');
+  playBtn.title = 'Pause';
   state.audio?.sync(state.time, true);
   state.lastTs = performance.now();
   state.raf = requestAnimationFrame(tick);
 }
 function pause() {
   state.playing = false;
-  playBtn.textContent = '▶';
+  playBtn.classList.toggle('playing', false);
+  playBtn.setAttribute('aria-label', 'Play');
+  playBtn.title = 'Play';
   cancelAnimationFrame(state.raf);
   state.audio?.sync(state.time, false);
 }
@@ -933,14 +940,45 @@ function wireEvents() {
     const t = (e.target as HTMLElement).closest('[data-reset]') as HTMLElement | null;
     if (t) resetMedia(Number(t.dataset.reset));
   });
+  mediaList.addEventListener('dragover', (e) => {
+    const cardEl = (e.target as HTMLElement).closest('.media-card') as HTMLElement | null;
+    if (!cardEl) return;
+    e.preventDefault();
+    e.stopPropagation();
+    mediaList.querySelectorAll('.media-card.drop-target').forEach((el) => { if (el !== cardEl) el.classList.remove('drop-target'); });
+    cardEl.classList.add('drop-target');
+  });
+  mediaList.addEventListener('dragleave', (e) => {
+    const cardEl = (e.target as HTMLElement).closest('.media-card') as HTMLElement | null;
+    if (cardEl && !cardEl.contains(e.relatedTarget as Node | null)) cardEl.classList.remove('drop-target');
+  });
+  mediaList.addEventListener('drop', (e) => {
+    const cardEl = (e.target as HTMLElement).closest('.media-card') as HTMLElement | null;
+    mediaList.querySelectorAll('.drop-target').forEach((el) => el.classList.remove('drop-target'));
+    document.body.classList.remove('dragging');
+    if (!cardEl) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const input = cardEl.querySelector<HTMLInputElement>('input[data-replace]');
+    const f = e.dataTransfer?.files?.[0];
+    if (!input) { toast('Only image cards can be replaced'); return; }
+    if (!f) return;
+    if (!f.type.startsWith('image/') && !/\.(png|jpe?g|webp)$/i.test(f.name)) {
+      toast('Drop a photo file onto an image card', true);
+      return;
+    }
+    void replaceMedia(Number(input.dataset.replace), f);
+  });
   playBtn.addEventListener('click', togglePlay);
   $('prevFrame').addEventListener('click', () => stepFrame(-1));
   $('nextFrame').addEventListener('click', () => stepFrame(1));
   loopBtn.addEventListener('click', () => {
     state.loop = !state.loop;
     loopBtn.classList.toggle('active', state.loop);
+    loopBtn.setAttribute('aria-pressed', String(state.loop));
   });
   loopBtn.classList.toggle('active', state.loop);
+  loopBtn.setAttribute('aria-pressed', String(state.loop));
   timeRange.addEventListener('input', () => {
     if (!state.scene) return;
     state.time = Number(timeRange.value);
@@ -948,8 +986,10 @@ function wireEvents() {
     render();
   });
   window.addEventListener('keydown', (e) => {
-    const t = e.target as HTMLElement;
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    if (document.querySelector('dialog[open]')) return;
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    if (e.code === 'Space' && t && (t.tagName === 'BUTTON' || t.tagName === 'SUMMARY')) return;
     if (!state.scene) return;
     if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
     else if (e.code === 'ArrowLeft') { e.preventDefault(); stepFrame(-1); }
@@ -961,10 +1001,12 @@ function wireEvents() {
   window.addEventListener('drop', async (e) => {
     e.preventDefault();
     document.body.classList.remove('dragging');
+    mediaList.querySelectorAll('.drop-target').forEach((el) => el.classList.remove('drop-target'));
     const f = e.dataTransfer?.files?.[0];
     if (!f) return;
-    if (/\.xml$/i.test(f.name) || f.type.includes('xml')) await loadXmlText(await f.text(), f.name);
-    else await loadZipBuffer(await f.arrayBuffer(), '');
+    if (/\.xml$/i.test(f.name) || f.type.includes('xml')) { await loadXmlText(await f.text(), f.name); return; }
+    if (!/\.zip$/i.test(f.name) && f.type !== 'application/zip') { toast('Drop a .zip or .xml project file'); return; }
+    await loadZipBuffer(await f.arrayBuffer(), '');
   });
 }
 

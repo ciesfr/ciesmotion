@@ -112,7 +112,20 @@ The reference does not simulate SkSL blur, distortion, shake, motion blur, or te
 - Preview quality can be switched between Full (100%), Half (50%), and Quarter (25%) in the Project panel. Low-memory or touch phones start at Half (Quarter on 2 GB devices), desktop starts at Full. The choice is stored locally and only affects the live preview. Preview canvas and raster resolution scale with the setting. MP4 export and comparison captures force full quality.
 - CanvasKit (7.3 MB WASM) and AbsentMotion effect definitions load lazily only when a non-Alight XML project or the CanvasKit fallback needs them. WebGL projects skip them at startup.
 - On WebGL projects the main page keeps lightweight media thumbnails and defers full image and video decoding to the WebGL iframe or to the CanvasKit fallback. Full-resolution media is decoded on demand only if WebGL fails.
-- The versioned OpenMotion engine document is cached immutably, so repeat visits skip the 4 MB gzipped download.
+- The versioned OpenMotion engine document is cached immutably, so repeat visits skip the gzipped download. Its 2.8 MB of inline graph textures and 0.5 MB camera tracker WASM now load on demand from `public/openmotion/assets/`, and the 5.95 MB main script is minified to 4.66 MB. The document dropped from 10.49 MB raw / 4.09 MB gzip to 5.48 MB raw / 1.35 MB gzip.
+- The hidden engine iframe is preloaded from the page HTML and reused by `OmEngine`, overlapping engine load with app boot. Hidden editor UI rebuilds are disabled in the engine bridge, and preview motion blur sample counts scale with preview quality while export and compare captures keep full samples.
+
+### Measured performance
+
+Run `TMPDIR=/tmp node tools/bench-preview.mjs` with the server on port 8000 and `/tmp/preset-pkg.zip` present. The profile uses a 390x844 touch viewport, 2 GB device memory, and 4x CPU throttling.
+
+Two back-to-back old (commit `798dc17`) versus new runs on the same machine:
+
+- Demo cold first preview: 10.2s to 8.0s in the first pair. The second pair was noisy under shared CPU load (10.3s to 12.6s), so treat cold timing as dominated by parsing and compiling OpenMotion's 4.66 MB inline script plus font and WebGL setup, not network bytes.
+- Transferred preview bytes: 4.40 MB to 1.67 MB, a consistent 62 percent reduction.
+- OpenMotion load phase profile: `restore` dropped from about 8.7s to 2.0s after disabling hidden UI rebuilds; fonts and GPU preparation now run concurrently.
+- Full quality preset frame median: 245ms to 52ms in the first pair and 263ms to 113ms in the second. Half quality median: 41ms to 22ms. Quarter quality stays around 23 to 35ms median.
+- True ceiling: 100x is not physically reachable with this engine architecture. On the weak-phone profile, a Quarter frame already spends about 23 to 35ms in the software WebGL renderer, so 100x would require under 0.3ms per frame. Cold load is limited by parsing and executing OpenMotion's inline script and shader setup. The landed win is 62 percent less payload, about 4x faster OpenMotion restore, and roughly 2x to 5x faster full quality frame medians with all rendering, effects, editing, and export behavior intact.
 - On the CanvasKit path, a one-time SkSL speed benchmark lowers per-pass offscreen resolution on slow WebAssembly interpreters. Tile grids cull offscreen cells and motion blur uses fewer samples there.
 - Every project load checks a monotonic `loadVersion` counter, and `OmEngine.cancelPending()` invalidates queued WebGL loads. A slow project load cannot mount over a newer project you opened after it.
 

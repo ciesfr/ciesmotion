@@ -72,11 +72,16 @@ function mimeFor(name: string): string {
 function loadBridgeWindow(): Promise<OmIframeWindow> {
   if (iframePromise) return iframePromise;
   iframePromise = new Promise<OmIframeWindow>((resolve, reject) => {
-    const iframe = document.createElement('iframe');
-    iframe.src = '/openmotion/index.html?v=20261228a';
-    iframe.title = 'Open Motion WebGL engine';
-    iframe.setAttribute('aria-hidden', 'true');
-    iframe.style.cssText = 'position:fixed;left:-24px;top:0;width:2px;height:2px;opacity:0;pointer-events:none;border:0';
+    const existing = document.getElementById('omEngineHost') as HTMLIFrameElement | null;
+    const iframe = existing || document.createElement('iframe');
+    if (existing) {
+      iframe.style.cssText = 'position:fixed;left:-24px;top:0;width:2px;height:2px;opacity:0;pointer-events:none;border:0';
+    } else {
+      iframe.src = '/openmotion/index.html?v=20261228b';
+      iframe.title = 'Open Motion WebGL engine';
+      iframe.setAttribute('aria-hidden', 'true');
+      iframe.style.cssText = 'position:fixed;left:-24px;top:0;width:2px;height:2px;opacity:0;pointer-events:none;border:0';
+    }
     const timer = setTimeout(() => reject(new Error('Open Motion engine timed out')), 60000);
     const poll = () => {
       const win = iframe.contentWindow as OmIframeWindow | null;
@@ -90,7 +95,7 @@ function loadBridgeWindow(): Promise<OmIframeWindow> {
     const interval = setInterval(poll, 100);
     iframe.addEventListener('load', poll);
     iframe.addEventListener('error', () => { clearInterval(interval); clearTimeout(timer); reject(new Error('Open Motion engine failed to load')); });
-    document.body.appendChild(iframe);
+    if (!existing) document.body.appendChild(iframe);
   }).catch((err) => { iframePromise = null; throw err; });
   return iframePromise;
 }

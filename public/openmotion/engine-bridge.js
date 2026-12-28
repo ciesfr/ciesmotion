@@ -99,11 +99,26 @@
     } catch (e) {}
   }
 
+  function applyPreviewPerf(value) {
+    const q = Number(value) || 1;
+    try {
+      if (window.omsMotionBlur && window.omsMotionBlur.limits) {
+        window.omsMotionBlur.limits.previewSamples = q >= 0.999 ? 64 : q >= 0.5 ? 32 : 16;
+      }
+    } catch (e) {}
+  }
+
   window.OMBridge = {
     info() { return lastInfo; },
 
     async load(xmlText, files, xmlName) {
       const __t = {}; let __mark = performance.now(); const __tick = (k) => { const n = performance.now(); __t[k] = Math.round(n - __mark); __mark = n; };
+      try { applyPreviewPerf(localStorage.getItem('oms_preview_quality') || '1'); } catch (e) {}
+      try {
+        if (window.ui && typeof window.ui.rebuildAll === 'function') window.ui.rebuildAll = function () {};
+        if (window.timeline && typeof window.timeline.rebuild === 'function') window.timeline.rebuild = function () {};
+        if (window.omsEditorAmbient && typeof window.omsEditorAmbient.nudge === 'function') window.omsEditorAmbient.nudge = function () {};
+      } catch (e) {}
       try { if (window.clock && window.clock.stop) window.clock.stop(); } catch (e) {}
       for (const l of window.model.layers || []) {
         try { if (l.video) l.video.pause(); if (l.audio) l.audio.pause(); } catch (e) {}
@@ -188,12 +203,14 @@
           }
         }
       }
-      await Promise.all(fontJobs);
+      const fontsPromise = Promise.all(fontJobs);
+      const gpuPromise = window.omsAMGPU.prepare(window.renderer, scene.layers);
+      await fontsPromise;
       clearGpuCache();
       __tick('fonts');
 
       __tick('beforeGpu');
-      const gpuState = await window.omsAMGPU.prepare(window.renderer, scene.layers);
+      const gpuState = await gpuPromise;
       __tick('gpuPrepare');
       const usedIds = window.omsAMGPU.requiredEffects(scene.layers);
       const failedEffects = [...(gpuState.engine.failedEffects || [])].filter(id => usedIds.has(id));
@@ -211,9 +228,40 @@
 
       const toWarm = window.model.layers.filter(l => l.type === 'image' || l.type === 'video');
       const failures = [];
-      for (let i = 0; i < toWarm.length; i += 6) {
-        await Promise.all(toWarm.slice(i, i + 6).map(l => AL.prepareLayer(l).catch(e => failures.push(String((e && e.message) || e)))));
-      }
+      const waitLayerMedia = async (l) => {
+        try {
+          if (l.type === 'image') {
+            const img = l.img;
+            if (!img) return;
+            if (img.complete && img.naturalWidth > 0) return;
+            await new Promise((resolve) => {
+              if (img.complete && img.naturalWidth > 0) return resolve();
+              let done = false;
+              const ok = () => { if (!done) { done = true; resolve(); } };
+              img.addEventListener('load', ok, { once: true });
+              img.addEventListener('error', ok, { once: true });
+              setTimeout(ok, 3000);
+            });
+          } else if (l.type === 'video') {
+            if (window.OMSAMVideoSource && typeof window.OMSAMVideoSource.ensure === 'function') {
+              try { await window.OMSAMVideoSource.ensure(l); } catch (e) {}
+            }
+            const v = l.video;
+            if (v && v.readyState < 2) {
+              await new Promise((resolve) => {
+                let done = false;
+                const ok = () => { if (!done) { done = true; resolve(); } };
+                v.addEventListener('loadeddata', ok, { once: true });
+                v.addEventListener('error', ok, { once: true });
+                setTimeout(ok, 3000);
+              });
+            }
+          }
+        } catch (e) {
+          failures.push(String((e && e.message) || e));
+        }
+      };
+      await Promise.all(toWarm.map(waitLayerMedia));
       __tick('warmMedia');
       muteOmAudio();
       clearGpuCache();
@@ -338,6 +386,7 @@
 
     setPreviewQuality(value) {
       if (typeof window.omsSetPreviewQuality !== 'function') return false;
+      applyPreviewPerf(value);
       window.omsSetPreviewQuality(String(value));
       if (window.renderer && typeof window.renderer.render === 'function') window.renderer.render();
       return true;

@@ -91,8 +91,8 @@ interface State {
 function defaultPreviewQuality(): number {
   try {
     const mem = Number((navigator as Navigator & { deviceMemory?: number }).deviceMemory || 0);
-    if (mem > 0 && mem <= 2) return 0.25;
-    if ((typeof matchMedia === 'function' && matchMedia('(pointer:coarse)').matches) || (mem > 0 && mem <= 4)) return 0.5;
+    if ((typeof matchMedia === 'function' && matchMedia('(pointer:coarse)').matches) || (mem > 0 && mem <= 2)) return 0.25;
+    if (mem > 0 && mem <= 4) return 0.5;
   } catch { }
   return 1;
 }

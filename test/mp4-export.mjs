@@ -51,6 +51,23 @@ try {
 
   await page.click('#exportMp4Btn');
   assert.equal(await page.evaluate(() => document.getElementById('mp4Dialog').open), true, 'MP4 dialog opens');
+  await page.waitForTimeout(350);
+  const dialogShotB64 = (await page.screenshot()).toString('base64');
+  const dialogPixels = await page.evaluate(async (b64) => {
+    const bmp = await createImageBitmap(await (await fetch('data:image/png;base64,' + b64)).blob());
+    const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+    const x = c.getContext('2d'); x.drawImage(bmp, 0, 0);
+    const d = x.getImageData(0, 0, c.width, c.height).data;
+    let accent = 0, card = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      if (r > 60 && r < 140 && g > 175 && b > 230) accent++;
+      if (r >= 21 && r <= 33 && g >= 23 && g <= 35 && b >= 26 && b <= 38) card++;
+    }
+    return { accent, card };
+  }, dialogShotB64);
+  assert.ok(dialogPixels.accent > 300, `expected visible cyan MP4 Start button pixels on dialog, got ${dialogPixels.accent}`);
+  assert.ok(dialogPixels.card > 20000, `expected solid dialog card pixels above backdrop, got ${dialogPixels.card}`);
   await page.selectOption('#mp4Size', '540x540');
   await page.click('#mp4CloseBtn');
   assert.equal(await page.evaluate(() => document.getElementById('mp4Dialog').open), false, 'MP4 dialog closes');

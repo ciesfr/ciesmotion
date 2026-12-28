@@ -645,6 +645,7 @@ function openMp4Dialog() {
   ($('mp4ProgressBox') as HTMLElement).hidden = true;
   ($('mp4ProgressBar') as HTMLProgressElement).value = 0;
   $('mp4ProgressText').textContent = 'Preparing...';
+  $('mp4Hint').textContent = 'Exports the full timeline frame by frame with audio. Long videos can take a few minutes on slow GPUs.';
   dialog.showModal();
 }
 
@@ -720,9 +721,9 @@ async function runMp4Export() {
       toast('MP4 export cancelled');
       ($('mp4Dialog') as HTMLDialogElement).close();
     } else {
-      text.textContent = 'Export failed: ' + String((err as Error)?.message || err);
       ($('mp4Options') as HTMLElement).hidden = false;
       ($('mp4ProgressBox') as HTMLElement).hidden = true;
+      $('mp4Hint').textContent = 'Export failed: ' + String((err as Error)?.message || err);
       toast('MP4 export failed: ' + String((err as Error)?.message || err), true);
     }
   } finally {
@@ -941,12 +942,13 @@ function wireEvents() {
     if (t) resetMedia(Number(t.dataset.reset));
   });
   mediaList.addEventListener('dragover', (e) => {
+    document.body.classList.remove('dragging');
     const cardEl = (e.target as HTMLElement).closest('.media-card') as HTMLElement | null;
-    if (!cardEl) return;
-    e.preventDefault();
-    e.stopPropagation();
     mediaList.querySelectorAll('.media-card.drop-target').forEach((el) => { if (el !== cardEl) el.classList.remove('drop-target'); });
-    cardEl.classList.add('drop-target');
+    if (cardEl && cardEl.querySelector('input[data-replace]')) {
+      e.preventDefault();
+      cardEl.classList.add('drop-target');
+    }
   });
   mediaList.addEventListener('dragleave', (e) => {
     const cardEl = (e.target as HTMLElement).closest('.media-card') as HTMLElement | null;
@@ -956,13 +958,13 @@ function wireEvents() {
     const cardEl = (e.target as HTMLElement).closest('.media-card') as HTMLElement | null;
     mediaList.querySelectorAll('.drop-target').forEach((el) => el.classList.remove('drop-target'));
     document.body.classList.remove('dragging');
-    if (!cardEl) return;
+    const f = e.dataTransfer?.files?.[0];
+    if (!cardEl || !f) return;
+    if (/\.(zip|xml)$/i.test(f.name) || f.type.includes('xml') || f.type === 'application/zip') return;
     e.preventDefault();
     e.stopPropagation();
     const input = cardEl.querySelector<HTMLInputElement>('input[data-replace]');
-    const f = e.dataTransfer?.files?.[0];
-    if (!input) { toast('Only image cards can be replaced'); return; }
-    if (!f) return;
+    if (!input) { toast('Only image cards accept photo drops'); return; }
     if (!f.type.startsWith('image/') && !/\.(png|jpe?g|webp)$/i.test(f.name)) {
       toast('Drop a photo file onto an image card', true);
       return;
@@ -996,7 +998,11 @@ function wireEvents() {
     else if (e.code === 'ArrowRight') { e.preventDefault(); stepFrame(1); }
   });
   new ResizeObserver(() => resizeCanvas()).observe(stageView);
-  window.addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('dragging'); });
+  window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    const overMedia = (e.target as HTMLElement | null)?.closest?.('.media-panel');
+    document.body.classList.toggle('dragging', !overMedia);
+  });
   window.addEventListener('dragleave', (e) => { if (e.relatedTarget === null) document.body.classList.remove('dragging'); });
   window.addEventListener('drop', async (e) => {
     e.preventDefault();

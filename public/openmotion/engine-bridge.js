@@ -5,6 +5,15 @@
   let sourceToIds = new Map();
   let lastInfo = null;
 
+  window.omsPreviewRasterCap = function (layer) {
+    const stack = layer && layer.effectStack ? layer.effectStack : [];
+    for (const fx of stack) {
+      if (!fx || fx.enabled === false) continue;
+      const id = String(fx.specId || (fx.amEffect && fx.amEffect.id) || '');
+      if (/(?:pagecurl|bendwarp|magnifybg)$/.test(id)) return 0.25;
+    }
+    return 1;
+  };
   try { if (typeof window.toast === 'function') window.toast = function () {}; } catch (e) {}
   try { if (typeof persistentStore !== 'undefined' && persistentStore) persistentStore.saveCurrent = function () { return Promise.resolve(); }; } catch (e) {}
   try { if (typeof autosave !== 'undefined' && autosave) { if (autosave.stop) autosave.stop(); if (autosave.clear) autosave.clear(); } } catch (e) {}
@@ -22,6 +31,8 @@
     if (/philadelphia/.test(stem)) return { family: 'Playfair Display', weight: 600 };
     if (/jimmy|collins/.test(stem)) return { family: 'Caveat', weight: 600 };
     if (/cool/.test(stem)) return { family: 'Permanent Marker', weight: 400 };
+    if (/happytime/.test(stem)) return { family: 'Luckiest Guy', weight: 400 };
+    if (/helveticaneue|helvetica|arial/.test(stem)) return { family: 'Inter', weight: /light|thin/.test(stem) ? 300 : 600 };
     return { family: 'Inter', weight: 600 };
   }
 
@@ -46,7 +57,7 @@
           const base = String(item.name || '').split(/[\\/]/).pop().toLowerCase();
           if (base && base === want && item.data && item.data.byteLength > 1000) { buf = item.data; break; }
         }
-        if (!buf) {
+        if (!buf && !/^(?:happytime|helveticaneue)/i.test(want)) {
           const res = await fetch('/api/fontfile?name=' + encodeURIComponent(fname));
           if (res.ok) buf = await res.arrayBuffer();
         }
@@ -97,6 +108,41 @@
       const st = window.omsAMGPU.state(window.renderer);
       window.omsAMGPU.clearLayerCache(st);
     } catch (e) {}
+  }
+
+  async function waitVideoFrames(timeoutMs) {
+    try {
+      const model = window.model;
+      if (!model || !Array.isArray(model.layers)) return false;
+      const t = Number(model.time) || 0;
+      const active = model.layers.filter((l) => {
+        if (!l || !(l.type === 'video' || l.video) || !l.video || l.hidden) return false;
+        if (typeof model.layerActiveAt === 'function') return model.layerActiveAt(l, t);
+        const s = Number(l.start) || 0;
+        const d = Number(l.duration) || 0;
+        return t >= s - 0.001 && t <= s + d + 0.001;
+      });
+      if (!active.length) return false;
+      const ready = () => active.every((l) => {
+        const v = l.video;
+        if (!v || v.readyState < 2 || v.seeking) return false;
+        if (!l.frameCacheReady) return false;
+        return Math.abs((Number(l.frameCacheTime) || 0) - (Number(v.currentTime) || 0)) <= 0.12;
+      });
+      if (ready()) return false;
+      const deadline = performance.now() + Math.max(0, timeoutMs || 0);
+      while (!ready() && performance.now() < deadline) {
+        for (const l of active) {
+          const v = l.video;
+          if (!v || v.readyState < 2 || v.seeking) continue;
+          if (l.frameCacheReady && Math.abs((Number(l.frameCacheTime) || 0) - (Number(v.currentTime) || 0)) <= 0.12) continue;
+          try { l.cacheVideoFrame?.(false); } catch (e) {}
+        }
+        if (ready()) break;
+        await new Promise((resolve) => setTimeout(resolve, 24));
+      }
+      return true;
+    } catch (e) { return false; }
   }
 
   function applyPreviewPerf(value) {
@@ -230,6 +276,7 @@
       const failures = [];
       const waitLayerMedia = async (l) => {
         try {
+          try { if (window.model && typeof window.model.hydratePreviewLayer === 'function') window.model.hydratePreviewLayer(l, { all: true }); } catch (e) {}
           if (l.type === 'image') {
             const img = l.img;
             if (!img) return;
@@ -268,6 +315,7 @@
       window.model.time = 0;
       window.media.sync(0, false, true, { forceSeek: true });
       muteOmAudio();
+      await waitVideoFrames(4000);
       window.renderer.render();
       __tick('firstRender');
       lastInfo = {
@@ -302,10 +350,14 @@
       return true;
     },
 
-    renderAt(tSec, playing, forceSeek) {
+    async renderAt(tSec, playing, forceSeek) {
       const r = window.renderer;
       if (r && r._nativeExportTarget) r.clearNativeExportTarget();
-      return this._render(tSec, playing, forceSeek);
+      this._render(tSec, playing, forceSeek);
+      if (!playing && await waitVideoFrames(1500)) {
+        this._render(tSec, playing, forceSeek);
+      }
+      return true;
     },
 
     async setMediaBytes(uri, bytes, type) {
@@ -426,7 +478,7 @@
         const info = await window.OMBridge.load(String(d.xmlText || ''), Array.isArray(d.files) ? d.files : [], String(d.xmlName || 'project.xml'));
         reply(true, info);
       } else if (d.op === 'renderAt') {
-        window.OMBridge.renderAt(Number(d.tSec) || 0, !!d.playing, !!d.forceSeek);
+        await window.OMBridge.renderAt(Number(d.tSec) || 0, !!d.playing, !!d.forceSeek);
         reply(true, { rendered: true });
       } else if (d.op === 'setMediaBytes') {
         const n = await window.OMBridge.setMediaBytes(String(d.uri || ''), new Uint8Array(d.bytes || []), d.type);
@@ -447,6 +499,7 @@
           : (r && r.setNativeExportTarget ? r.setNativeExportTarget(w, h) : { ok: false });
         if (!target.ok && r && r._nativeExportTarget) r.clearNativeExportTarget();
         window.OMBridge._render(tSec, false, true);
+        if (await waitVideoFrames(3000)) window.OMBridge._render(tSec, false, true);
         const glCanvas = r.canvas;
         omRpcCanvas.width = w; omRpcCanvas.height = h;
         omRpcCtx.setTransform(1, 0, 0, 1, 0, 0);

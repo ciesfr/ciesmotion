@@ -65,7 +65,7 @@ try {
   const center = () => page.evaluate(async () => {
     const iframe = Array.from(document.querySelectorAll('iframe')).find(f => f.src.includes('/openmotion/'));
     const w = iframe.contentWindow;
-    w.OMBridge._render(0.2, false, true);
+    await w.OMBridge.renderAt(0.2, false, true);
     const cv = w.renderer.canvas;
     const c = document.createElement('canvas'); c.width = cv.width; c.height = cv.height;
     const x = c.getContext('2d'); x.drawImage(cv, 0, 0);
